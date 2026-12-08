@@ -1,0 +1,193 @@
+<!doctype html>
+<html lang="en">
+<head>
+  <meta charset="utf-8">
+  <meta name="viewport" content="width=device-width, initial-scale=1">
+  <title>ATtiny85 Lab</title>
+  <link rel="stylesheet" href="theme.css">   <!-- colours, fonts, sizes: edit this one -->
+  <link rel="stylesheet" href="style.css">
+</head>
+<body>
+  <header class="topbar">
+    <div class="brand">
+      <svg viewBox="0 0 24 24" width="22" height="22" aria-hidden="true"><rect x="6" y="3" width="12" height="18" rx="2" fill="currentColor"/><g stroke="currentColor" stroke-width="2"><path d="M2 7h4M2 12h4M2 17h4M18 7h4M18 12h4M18 17h4"/></g><circle cx="12" cy="6" r="1.4" fill="var(--bg)"/></svg>
+      <span>ATtiny85 <b>Lab</b></span>
+    </div>
+
+    <div class="group">
+      <label class="sr" for="program">Program</label>
+      <select id="program" title="Firmware"></select>
+      <button id="upload-btn" class="btn ghost" title="Load your own .hex / .elf">Upload…</button>
+      <input id="upload" type="file" accept=".hex,.elf,.bin" hidden>
+      <button id="build" class="btn build-btn" type="button" hidden title="Rebuild with PlatformIO and reload (B)">⚒ Build</button>
+      <button id="build-log-btn" class="btn ghost" type="button" hidden title="Show the last build output">Log</button>
+    </div>
+
+    <div class="group controls">
+      <button id="run" class="btn primary" title="Run / pause (space)">▶ Run</button>
+      <button id="step" class="btn" title="Execute one instruction (s)">Step</button>
+      <button id="step100" class="btn" title="Execute 100 instructions">×100</button>
+      <button id="reset" class="btn" title="Reset the chip">Reset</button>
+      <label class="speed">Speed
+        <select id="speed">
+          <option value="0.001">0.001×</option>
+          <option value="0.01">0.01×</option>
+          <option value="0.1">0.1×</option>
+          <option value="0.25">0.25×</option>
+          <option value="0.5">0.5×</option>
+          <option value="1" selected>1× (real time)</option>
+          <option value="2">2×</option>
+          <option value="5">5×</option>
+          <option value="10">10×</option>
+          <option value="50">50×</option>
+        </select>
+      </label>
+    </div>
+
+    <div class="stats">
+      <span id="status" class="badge">—</span>
+      <span><small>sim time</small><b id="simtime">0.000 s</b></span>
+      <span><small>actual</small><b id="achieved">—</b></span>
+      <span><small>clock</small><b id="clock">—</b></span>
+      <button id="theme" class="btn theme-btn" type="button" title="Theme: auto">◐</button>
+    </div>
+  </header>
+
+  <main class="layout">
+    <section class="card bench">
+      <div class="card-head">
+        <h2>Schematic</h2>
+        <div class="toolbar" role="toolbar" aria-label="Schematic tools">
+          <div class="seg" role="group" aria-label="Tool">
+            <button class="tb" id="tool-move" aria-pressed="true" title="Move tool (V): select, drag and wire parts"><svg viewBox="0 0 24 24"><path d="M5 3l14 8-6 2-2 6z"/></svg>Move</button>
+            <button class="tb" id="tool-hand" aria-pressed="false" title="Hand tool (H): press buttons, flip switches, turn pots"><svg viewBox="0 0 24 24"><path d="M8 13V5.5a1.5 1.5 0 0 1 3 0V11m0-6.5a1.5 1.5 0 0 1 3 0V11m0-5a1.5 1.5 0 0 1 3 0v6m0-3a1.5 1.5 0 0 1 3 0V15a7 7 0 0 1-7 7h-1a7 7 0 0 1-5.6-2.8L3.2 16a1.6 1.6 0 0 1 2.5-2L8 16"/></svg>Hand</button>
+          </div>
+          <div class="tb-group" aria-label="Parts: drag onto the schematic">
+            <span class="tb-label">Drag:</span>
+            <button class="tb part" data-add="led" title="Add an LED"><svg viewBox="0 0 24 24"><path d="M3 12h5M16 12h5M8 6v12l8-6zM16 6v12"/></svg>LED</button>
+            <button class="tb part" data-add="res" title="Add a resistor"><svg viewBox="0 0 24 24"><path d="M2 12h3l2-4 3 8 3-8 3 8 2-4h4"/></svg>Resistor</button>
+            <button class="tb part" data-add="button" title="Add a push button"><svg viewBox="0 0 24 24"><path d="M2 16h5M17 16h5M5 10h14M12 10V5M9 5h6"/><circle cx="7" cy="16" r="1.5"/><circle cx="17" cy="16" r="1.5"/></svg>Button</button>
+            <button class="tb part" data-add="switch" title="Add a toggle switch"><svg viewBox="0 0 24 24"><path d="M2 15h5M17 15h5M7 15l9-6"/><circle cx="7" cy="15" r="1.5"/><circle cx="17" cy="15" r="1.5"/></svg>Switch</button>
+            <button class="tb part" data-add="pot" title="Add a potentiometer"><svg viewBox="0 0 24 24"><path d="M2 10h3l2-4 3 8 3-8 3 8 2-4h4M12 22v-8M9 17l3-3 3 3"/></svg>Pot</button>
+            <button class="tb part" data-add="vcc" title="Add a VCC (+5 V) symbol"><svg viewBox="0 0 24 24"><path d="M12 21v-12M6 9h12M12 3v2"/></svg>VCC</button>
+            <button class="tb part" data-add="gnd" title="Add a ground symbol"><svg viewBox="0 0 24 24"><path d="M12 3v9M5 12h14M8 16h8M11 20h2"/></svg>GND</button>
+            <button class="tb part" data-add="script"><svg viewBox="0 0 24 24"><path d="M8 7l-5 5 5 5M16 7l5 5-5 5M14 4l-4 16"/></svg>Script</button>
+          </div>
+          <div class="tb-group" aria-label="View">
+            <button class="tb icon" id="zoom-out" title="Zoom out">−</button>
+            <span id="zoom-label" class="zoom mono">100%</span>
+            <button class="tb icon" id="zoom-in" title="Zoom in">+</button>
+            <button class="tb" id="fit" title="Fit the circuit in view (F)">Fit</button>
+          </div>
+          <div class="tb-group" aria-label="File">
+            <button class="tb" id="export" title="Download the circuit as JSON">Export</button>
+            <button class="tb" id="import" title="Load a circuit JSON file">Import</button>
+            <input id="import-file" type="file" accept=".json,application/json" hidden>
+            <button class="tb" id="clear" title="Remove every part except the chip">Clear</button>
+          </div>
+        </div>
+      </div>
+      <svg id="board" class="sch" role="application" aria-label="Circuit schematic editor"></svg>
+      <div id="error" class="error" hidden></div>
+    </section>
+
+    <aside class="side">
+      <section class="card">
+        <div class="card-head"><h2>Inspector</h2></div>
+        <div id="inspector" class="inspector"></div>
+        <div id="checks" class="checks" hidden></div>
+      </section>
+
+      <section class="card">
+        <div class="card-head"><h2>Pins</h2></div>
+        <table class="pins">
+          <thead><tr><th>Pin</th><th>Mode</th><th>Lvl</th><th>Duty</th><th>Input</th></tr></thead>
+          <tbody id="pins"></tbody>
+        </table>
+      </section>
+    </aside>
+
+    <section class="card cpu">
+      <div class="card-head"><h2>CPU</h2><span id="func" class="mono muted"></span></div>
+      <div class="cpu-top">
+        <div><small>PC</small><b id="pc" class="mono">—</b></div>
+        <div><small>SP</small><b id="sp" class="mono">—</b></div>
+        <div><small>cycles</small><b id="cycles" class="mono">—</b></div>
+        <div class="wide"><small>next</small><b id="insn" class="mono">—</b></div>
+      </div>
+      <div id="sreg" class="sreg"></div>
+      <div id="regs" class="regs mono"></div>
+    </section>
+
+    <section class="card vars">
+      <div class="card-head"><h2>Variables</h2><span class="muted small">from the ELF symbols · click a value to edit</span></div>
+      <div class="table-scroll">
+      <table class="vartable mono">
+        <colgroup><col class="c-name"><col class="c-addr"><col class="c-val"><col class="c-hex"></colgroup>
+        <thead><tr><th>name</th><th>addr</th><th>value</th><th>hex</th></tr></thead>
+        <tbody id="vars"></tbody>
+      </table>
+      </div>
+      <p id="novars" class="muted small">Load an <code>.elf</code> file to see the program's variables.</p>
+    </section>
+
+    <section class="card code">
+      <div class="card-head"><h2>Disassembly</h2><span class="muted small">click a line to toggle a breakpoint</span></div>
+      <div id="disasm" class="disasm mono"></div>
+    </section>
+
+    <section class="card ioregs">
+      <div class="card-head"><h2>I/O registers</h2></div>
+      <div id="io" class="io mono"></div>
+    </section>
+  </main>
+
+  <div id="toast" class="toast" role="status" aria-live="polite"></div>
+  <dialog id="code-dialog" class="dialog code-dialog" aria-labelledby="code-title">
+    <div class="dialog-head">
+      <b id="code-title">Script</b>
+      <span id="code-status" class="muted small"></span>
+      <button id="code-run" class="btn primary" type="button" title="Compile and run (Ctrl+Enter)">▶ Run</button>
+      <button id="code-restart" class="btn" type="button" title="Start the program again from the top">⟲ Restart</button>
+      <button id="code-template" class="btn ghost" type="button" title="Replace the code with the starting template">Template</button>
+      <button id="code-close" class="btn ghost" type="button" aria-label="Close">✕</button>
+    </div>
+    <div class="code-body">
+      <div class="code-edit">
+        <pre id="code-gutter" class="code-gutter" aria-hidden="true">1</pre>
+        <textarea id="code-text" spellcheck="false" autocapitalize="off" autocomplete="off" aria-label="mmcode program"></textarea>
+      </div>
+      <aside class="code-help">
+        <h3>Memory map</h3>
+        <table>
+          <tr><td><code>P0..P15</code></td><td>cells 0–15</td><td>write 1 high, 0 low, −1 release</td></tr>
+          <tr><td><code>IN0..</code></td><td>16–31</td><td>level seen (0/1)</td></tr>
+          <tr><td><code>MV0..</code></td><td>32–47</td><td>millivolts seen</td></tr>
+        </table>
+        <h3>Functions <span class="muted">(<code>cll name</code>, args in <code>[arg0]</code>)</span></h3>
+        <dl>
+          <dt>wait_ms / wait_us N</dt><dd>sleep N ms / µs of simulated time</dd>
+          <dt>wait_change MS</dt><dd>sleep until an input changes (0 = no timeout)</dd>
+          <dt>time_ms / time_us</dt><dd>[arg0] = simulated time</dd>
+          <dt>print N · putc C</dt><dd>write to the console below</dd>
+          <dt>rand MAX</dt><dd>[arg0] = random 0..MAX−1</dd>
+        </dl>
+        <p class="muted">Language: <code>mov add sub mul div mod shl shr and aor xor cmp jmp je jne jl jle jg jge jsr ret hlt</code>, <code>res name cell</code>, <code>tag name</code>. A loop without waits is throttled to 1 ms per 20 000 jumps.</p>
+      </aside>
+    </div>
+    <div id="code-error" class="code-error" hidden></div>
+    <pre id="code-console" class="code-console" aria-label="Console"></pre>
+  </dialog>
+  <dialog id="build-dialog" class="dialog" aria-labelledby="build-title">
+    <div class="dialog-head">
+      <b id="build-title">Build</b>
+      <span id="build-meta" class="muted small"></span>
+      <button id="build-again" class="btn" type="button">⚒ Build again</button>
+      <button id="build-close" class="btn ghost" type="button" aria-label="Close">✕</button>
+    </div>
+    <pre id="build-output" class="build-output"></pre>
+  </dialog>
+  <script src="schematic.js"></script>
+  <script src="app.js"></script>
+</body>
+</html>

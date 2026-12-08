@@ -1,0 +1,76 @@
+/* ==========================================================================
+   ATtiny85 Lab — THEME
+   --------------------------------------------------------------------------
+   Every colour, font and size of the page lives here. Edit this file to
+   restyle the lab; style.css only describes the layout and uses these names.
+
+   Colours are written as   light-dark(LIGHT, DARK)   so each token shows both
+   themes side by side. The page follows the system theme; the ◐ button in
+   the top bar forces light or dark (it sets <html data-theme="...">).
+   light-dark() needs Firefox 120+, Chrome 123+ or Safari 17.5+.
+
+   The schematic reads the "Logic levels" colours from JavaScript (wires,
+   chip pins, LEDs), so changing them here recolours the simulation too.
+   ========================================================================== */
+
+:root {
+  color-scheme: light dark;
+
+  /* ---- Surfaces ---------------------------------------------------------- */
+  --bg-c:        light-dark(#eef1f5, #0e1116);
+  --bg:          light-dark(#eef1f5, #0e1116);   /* page background            */
+  --panel:       light-dark(#ffffff, #161a21);   /* cards and top bar          */
+  --panel-2:     light-dark(#f4f6f9, #1c212a);   /* buttons, inputs, cells     */
+  --line:        light-dark(#dde2ea, #272e39);   /* borders and separators     */
+
+  /* ---- Text -------------------------------------------------------------- */
+  --text:        light-dark(#18202b, #e7eaf0);
+  --muted:       light-dark(#677184, #8a93a3);   /* labels, secondary text     */
+
+  /* ---- Accent and status ------------------------------------------------- */
+  --accent:      light-dark(#0a84d6, #4cc2ff);   /* links, selection, focus    */
+  --accent-text: light-dark(#ffffff, #04121c);   /* text on accent buttons     */
+  --ok:          light-dark(#1f9d5c, #38d67a);   /* "RUNNING" badge            */
+  --warn:        light-dark(#c77700, #ffb02e);   /* warnings, change flashes   */
+  --danger:      light-dark(#d93a2f, #ff5b4f);   /* errors, delete buttons     */
+
+  /* ---- Logic levels (pins, wires, LEDs) ---------------------------------- */
+  --sig-high:    light-dark(#e5483d, #ff5b4f);   /* pin / wire at 1            */
+  --sig-low:     light-dark(#2f6fe8, #3f7dff);   /* pin / wire at 0            */
+  --sig-short:   light-dark(#e08a00, #ffb02e);   /* short circuit              */
+  --sig-idle:    light-dark(#8d97a6, #6b7686);   /* wire nobody drives         */
+  --led-off:     light-dark(#3a3f47, #20242a);   /* unlit LED, mixed with its colour */
+
+  /* ---- Schematic --------------------------------------------------------- */
+  --sch-bg:      light-dark(#f7f9fb, #11161c);   /* drawing area               */
+  --sch-grid:    light-dark(#d5dce5, #1f2731);   /* grid dots                  */
+  --sch-ink:     light-dark(#2b3442, #c4ccd8);   /* symbol lines               */
+  --sch-body:    light-dark(#fdfdfb, #1d232c);   /* chip body, button caps     */
+  --sch-text:    light-dark(#1f2733, #d7dde6);   /* labels                     */
+
+  /* ---- Typography -------------------------------------------------------- */
+  --font-ui:   system-ui, -apple-system, Roboto, sans-serif;
+  --font-mono: ui-monospace, "SFMono-Regular", "JetBrains Mono", Menlo, Consolas, monospace;
+  --fs-base:  14px;    /* body text            */
+  --fs-small: 12px;    /* tables, hints        */
+  --fs-tiny:  11px;    /* captions             */
+
+  /* ---- Shape and spacing ------------------------------------------------- */
+  --radius-card:  2px;
+  --radius-ctl:    8px;    /* buttons, inputs   */
+  --radius-cell:   2px;    /* register cells    */
+  --gap:          14px;    /* space between cards */
+  --sidebar:     380px;    /* right column width  */
+
+  /* ---- Schematic sizes --------------------------------------------------- */
+  --sch-height:   clamp(380px, 62vh, 680px);
+  --sch-stroke:   1px;     /* symbol line width */
+  --sch-wire:     2.5px;   /* wire width        */
+
+  /* draw tools */
+  /* ---------- */
+}
+
+/* Forced themes (the ◐ button). */
+:root[data-theme="light"] { color-scheme: light; }
+:root[data-theme="dark"]  { color-scheme: dark; }

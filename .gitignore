@@ -1,0 +1,8 @@
+/build/
+server/uploads/
+__pycache__/
+examples/build/selftest_host
+*.vcd
+!examples/build/
+server/circuit.json
+server/circuit.json.tmp
