@@ -1,10 +1,17 @@
-# ATtiny85 emulator + web lab
+# esKema: ATtiny85 emulator + ESP32 lab + web workbench
 
 A cycle-counting ATtiny85 emulator in C++ (one executable) and a Python HTTP
 server that turns it into an interactive workbench in the browser: draw a
 schematic around the chip (LEDs, resistors, buttons, switches, potentiometers),
 press the buttons, turn the pots and watch the LEDs, the CPU, registers and the
 program's variables live.
+
+There are two **labs**, one microcontroller per lab, chosen at the top left of the page:
+
+| Lab | Runs | Engine |
+|---|---|---|
+| **ATtiny85** | `.elf` / `.hex` firmware, script parts (mmcode) | the C++ emulator in this folder |
+| **ESP32** | real ESP32 firmware (merged flash `.bin` or a PlatformIO build) | Espressif's QEMU + the esKema GPIO patch |
 
 ```
 attiny85-emu/
@@ -14,8 +21,11 @@ attiny85-emu/
 ├── examples/src/        example firmware in C (avr-gcc)
 ├── examples/build/      prebuilt .elf/.hex of the examples
 ├── examples/testbench/  mmcode testbenches, one per example
-├── tools/               platformio_emulator.py (pio run -t lab / emulate / emutest)
-└── tests/run_tests.sh   runs all testbenches (make test)
+├── examples/esp32/      esp32_demo.bin + its PlatformIO project (ESP32 lab)
+├── tools/               platformio_emulator.py (pio run -t lab / emulate / emutest),
+│                        build_qemu_esp32.sh + qemu-esp32-gpio.patch (ESP32 lab)
+├── third_party/qemu-esp32/  patched QEMU, installed by build_qemu_esp32.sh (not in the zip)
+└── tests/               run_tests.sh (make test), test_devices.py, test_esp32.py
 ```
 
 ## Quick start
@@ -30,7 +40,7 @@ the circuit in the **Schematic** editor:
 
 | Do | How |
 |---|---|
-| Add a part | **drag** it from the palette (LED, Resistor, Button, Switch, Pot, VCC, GND) onto the schematic |
+| Add a part | **drag** it from the palette (LED, Resistor, Button, Switch, Pot, VCC, GND, plus Script and ATtiny85 in the ATtiny85 lab, ESP32 in the ESP32 lab) onto the schematic |
 | Move the camera | drag empty space (or middle mouse), mouse wheel to zoom, **Fit** / `F` |
 | **Move tool** (`V`) | drag parts to move them, drag from a terminal ○ to another to wire (or click one, then the other; `Esc` cancels), `R` rotate, `Delete` remove |
 | **Hand tool** (`H`) | operate the circuit: press buttons (held while pressed), flip switches, drag or mouse-wheel a pot |
@@ -81,6 +91,67 @@ tag loop
   jmp loop
 ```
 
+### The ESP32 lab (real ESP32 firmware)
+
+Choose **ESP32 lab** at the top left (or start the server with `--board esp32`).
+The page switches to an ESP32-WROOM-32, drawn with its datasheet pinout (v3.8,
+figure 1 / table 2), and a **Serial** terminal. The ATtiny85, script parts,
+CPU, Variables, Disassembly and I/O panels belong to the ATtiny85 lab and are
+hidden. Each lab keeps its own circuit (`circuit.json` / `circuit-esp32.json`,
+or `attiny85-lab.json` / `esp32-lab.json` in a PlatformIO project).
+
+The firmware runs in **Espressif's QEMU** (`qemu-system-xtensa -machine esp32`):
+the real Xtensa cores, boot ROM, flash, timers and UART, in real time. Stock QEMU
+has no ESP32 GPIO model, so esKema ships a patch that adds one:
+
+```bash
+tools/build_qemu_esp32.sh      # clone espressif/qemu, apply the patch, build (~10 min)
+                               # installs third_party/qemu-esp32/bin/qemu-system-xtensa
+```
+
+It needs git, python3, ninja, a C compiler, pkg-config, glib2, pixman, libgcrypt
+and libslirp (the script's header lists the packages for Debian/Ubuntu, Fedora
+and Arch). The lab looks for QEMU in `--qemu`, `$ESKEMA_QEMU`,
+`third_party/qemu-esp32/`, `PATH`, then ESP-IDF's `~/.espressif/tools/qemu-xtensa`.
+With a stock QEMU the firmware still runs and the serial terminal works, but the
+pins don't move (the Inspector says so).
+
+| | |
+|---|---|
+| Firmware | a **merged flash image** (`.bin` with the bootloader at 0x1000: a factory image, `esptool merge-bin`, or **Upload…**), or the `firmware.bin` of a PlatformIO build (the lab merges bootloader + partitions + app with PlatformIO's esptool) |
+| Example | `examples/esp32/esp32_demo.bin`: IO2 blinks, a button on IO4 (to GND, pull-up) lights IO5 and prints `button pressed (n)`, serial input is echoed. Its source is in `examples/esp32/esp32_demo/` |
+| GPIO | outputs read ~200 times a second (LED brightness follows the recent duty); buttons, switches, rails and pots drive inputs. Pull-ups and pull-downs from IO_MUX and RTC IO work, so `INPUT_PULLUP` works on every pin |
+| Serial | UART0 at the bottom of the side panel: type a line, choose the line ending, **Send** |
+| EN | wiring EN low holds the chip in reset; releasing it boots again. **Reset** does the same |
+| Not emulated | Wi-Fi, Bluetooth, ADC, DAC, touch, PWM peripherals (LEDC/MCPWM drive pins through the GPIO matrix, which the patch doesn't model) |
+
+**About the ESP-AT firmware** (`ESP32-WROOM-32-AT-V4.1.1.0`, `factory/factory_WROOM-32.bin`):
+its bootloader and app start in the lab (the serial terminal shows the partition
+table and `at-init`), then it panics on the Wi-Fi/PHY registers (0x6003xxxx),
+which QEMU does not emulate, and reboots in a loop. So it can't answer AT
+commands here. Firmware that doesn't need the radio runs normally.
+
+How the patch works: the `esp32.gpio` device gets the ESP32's register layout
+(OUT/ENABLE with W1TS/W1TC for GPIO0–31 and 32–39, IN, IN1), the IO_MUX and RTC IO
+pad registers for pull resistors, and QOM properties `out`, `enable`, `out1`,
+`enable1` (read) and `ext-in`, `ext-mask`, `ext-in1`, `ext-mask1` (what the
+circuit drives). `server/esp32_lab.py` reads and writes them over QMP.
+
+The earlier **ESP32 mmcode board** (an mmcode program with the ESP32 pinout) is
+no longer offered on the page, since an ESP32 now means real firmware in its own
+lab. The C++ side still supports board-like script devices (`dev_set` options
+`in=`, `mv=`, `vcc=`, `reset=`, `noout=`, `adc=`; `DeviceOptions` in `src/devices.hpp`).
+
+### Logic analyzer
+
+**Show** opens it in the side bar: PB0–PB5 as waveforms built from the exact
+edge times the emulator records (nanoseconds), so PWM and short pulses are
+never missed. Pick a span (100 µs … 10 s), zoom with the mouse wheel, drag to
+pan (it holds the view; **Hold** freezes it too) and hover for a time cursor.
+Each channel shows its frequency (first to last rising edge in view) and duty
+cycle. Tracing only runs while the analyzer is shown; its colours are the
+`--la-*` variables in `theme.css`.
+
 ### Restyling
 
 All colours, fonts and sizes are CSS variables in **`server/web/theme.css`**,
@@ -88,12 +159,17 @@ each written as `light-dark(LIGHT, DARK)` with a comment saying where it is
 used; `style.css` only contains layout and refers to those names. The logic
 level colours (`--sig-high`, `--sig-low`, `--sig-short`, `--sig-idle`,
 `--led-off`) are also read by the schematic for wires, pins and LEDs. The ◐
-button in the top bar switches between system, light and dark theme.
+button in the top bar switches between system, light and dark theme. The ESP32
+lab's serial terminal uses `--uart-*` (height, colours).
 
 Server options: `--port`, `--host`, `--program FILE`, `--freq HZ`, `--ckdiv8`,
 `--open` (open the browser), `--project DIR` / `--env NAME` / `--pio CMD`
 (PlatformIO Build button), `--circuit FILE` (where the schematic is saved;
-default `<project>/attiny85-lab.json`, or `server/circuit.json`). POST requests
+default `<project>/attiny85-lab.json`, or `server/circuit.json`; the ESP32 lab
+uses the same name with `-esp32` / `esp32-lab.json`), `--board attiny85|esp32`
+(which lab to start; default from the project's platform, or a large `.bin`
+means ESP32), `--qemu PATH` (ESP32 QEMU). Extra endpoints: `GET/POST /api/lab`
+(current lab / switch), `GET /api/uart?since=N`, `POST /api/uart {text}`. POST requests
 must carry an `X-Lab: 1` header, so other web pages can't drive the lab.
 The server only uses the Python standard library.
 
@@ -121,6 +197,12 @@ pio run -t labstop    # stop the background lab
 pio run -t emulate    # build + run headless, print pin changes and variables
 pio run -t emutest    # build + run test/tb_main.mm (mmcode); fails the build on errors
 ```
+
+**ESP32 projects** use the same line and targets: with `platform = espressif32`
+and `board = esp32dev` (any classic ESP32 board), `pio run -t lab` starts the
+**ESP32 lab** with the build's `firmware.bin`, and **⚒ Build** rebuilds and
+reboots it. `custom_emu_qemu = /path/to/qemu-system-xtensa` picks a QEMU;
+`emulate` / `emutest` are ATtiny85-only.
 
 **Edit → rebuild loop:** keep the lab page open and either press **⚒ Build**
 in the top bar (or `B`), or run `pio run` / `pio run -t lab` in a terminal. The
@@ -203,6 +285,8 @@ run_us US            run_cycles N       step [N]
 pin N high|low|float|VOLTS              links G0..G5 (pins with the same G≠0 are wired)
 dev_set ID NPINS + '|'-prefixed source lines + .end   (script part; dev_del/dev_reset ID)
 dev_links ID G0..   dev_pin ID PIN high|low|float|VOLTS
+dev_set options: in=N mv=N vcc=V reset=PIN noout=a,b,.. adc=a,b,..   (boards)
+trace on|off        (pin edges with exact times in "trace" of the next state)
 vcc V
 peek ADDR LEN        poke ADDR VAL
 disasm WORDADDR N    disasm_around PC BEFORE AFTER
@@ -246,7 +330,9 @@ PB5 behaves as a normal I/O pin (as if RSTDISBL were programmed).
 the host and the ATtiny85 (CRC32, 8–64-bit arithmetic, float, printf, recursion,
 function pointers, jump tables) and the chip checks its checksum against the
 host's. Timer frequencies and duties were checked against the datasheet formulas
-from VCD waveforms. On a typical machine the emulator runs 10–20× faster than the
+from VCD waveforms. `tests/test_esp32.py` boots the ESP32 demo in QEMU
+through the web server and checks serial in/out, the blinking pin, the button
+and pull-up, EN reset and lab switching (skipped when no QEMU is installed). On a typical machine the emulator runs 10–20× faster than the
 real chip at 8 MHz.
 
 ## Rebuilding the examples

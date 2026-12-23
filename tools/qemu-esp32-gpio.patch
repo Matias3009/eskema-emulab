@@ -1,0 +1,279 @@
+diff --git a/hw/gpio/esp32_gpio.c b/hw/gpio/esp32_gpio.c
+index 5e25782..7b77d5c 100644
+--- a/hw/gpio/esp32_gpio.c
++++ b/hw/gpio/esp32_gpio.c
+@@ -33,9 +33,19 @@ static uint64_t esp32_gpio_read(void *opaque, hwaddr addr, unsigned int size)
+     } else if (s->enable_off && addr == s->enable_off) {
+         r = s->gpio_enable;
+     } else if (s->in_off && addr == s->in_off) {
+-        /* Output-enabled pins loop back; undriven pins reflect pull-up state */
++        /* Output-enabled pins loop back; externally driven pins read their
++         * level; the others reflect their pull-up state */
+         r = (s->gpio_out & s->gpio_enable) |
+-            (s->gpio_pullup & ~s->gpio_enable);
++            (s->ext_in & s->ext_mask & ~s->gpio_enable) |
++            ((s->gpio_pullup | s->rtc_pullup) & ~s->gpio_enable & ~s->ext_mask);
++    } else if (s->out1_off && addr == s->out1_off) {
++        r = s->gpio_out1;
++    } else if (s->enable1_off && addr == s->enable1_off) {
++        r = s->gpio_enable1;
++    } else if (s->in1_off && addr == s->in1_off) {
++        r = (s->gpio_out1 & s->gpio_enable1) |
++            (s->ext_in1 & s->ext_mask1 & ~s->gpio_enable1) |
++            ((s->gpio_pullup1 | s->rtc_pullup1) & ~s->gpio_enable1 & ~s->ext_mask1);
+     }
+ 
+     return r;
+@@ -58,6 +68,18 @@ static void esp32_gpio_write(void *opaque, hwaddr addr,
+         s->gpio_enable |= (uint32_t)value;
+     } else if (s->enable_w1tc_off && addr == s->enable_w1tc_off) {
+         s->gpio_enable &= ~(uint32_t)value;
++    } else if (s->out1_off && addr == s->out1_off) {
++        s->gpio_out1 = (uint32_t)value;
++    } else if (s->out1_w1ts_off && addr == s->out1_w1ts_off) {
++        s->gpio_out1 |= (uint32_t)value;
++    } else if (s->out1_w1tc_off && addr == s->out1_w1tc_off) {
++        s->gpio_out1 &= ~(uint32_t)value;
++    } else if (s->enable1_off && addr == s->enable1_off) {
++        s->gpio_enable1 = (uint32_t)value;
++    } else if (s->enable1_w1ts_off && addr == s->enable1_w1ts_off) {
++        s->gpio_enable1 |= (uint32_t)value;
++    } else if (s->enable1_w1tc_off && addr == s->enable1_w1tc_off) {
++        s->gpio_enable1 &= ~(uint32_t)value;
+     }
+ }
+ 
+@@ -67,11 +89,19 @@ static const MemoryRegionOps gpio_ops = {
+     .endianness = DEVICE_LITTLE_ENDIAN,
+ };
+ 
++static int esp32_iomux_pin(Esp32GpioState *s, hwaddr addr)
++{
++    if (s->iomux_mapped) {
++        return addr / 4 < ARRAY_SIZE(s->iomux_pin) ? s->iomux_pin[addr / 4] : -1;
++    }
++    return addr / 4;
++}
++
+ static uint64_t esp32_iomux_read(void *opaque, hwaddr addr, unsigned int size)
+ {
+     Esp32GpioState *s = ESP32_GPIO(opaque);
+-    int pin = addr / 4;
+-    if (pin < s->num_gpios) {
++    int pin = esp32_iomux_pin(s, addr);
++    if (pin >= 0 && pin < s->num_gpios) {
+         return s->iomux_regs[pin];
+     }
+     return 0;
+@@ -81,13 +111,15 @@ static void esp32_iomux_write(void *opaque, hwaddr addr,
+                               uint64_t value, unsigned int size)
+ {
+     Esp32GpioState *s = ESP32_GPIO(opaque);
+-    int pin = addr / 4;
+-    if (pin < s->num_gpios) {
++    int pin = esp32_iomux_pin(s, addr);
++    if (pin >= 0 && pin < s->num_gpios) {
++        uint32_t *pu = pin < 32 ? &s->gpio_pullup : &s->gpio_pullup1;
++        uint32_t bit = 1u << (pin & 31);
+         s->iomux_regs[pin] = (uint32_t)value;
+         if (value & (1 << ESP_IOMUX_FUN_PU_BIT)) {
+-            s->gpio_pullup |= (1u << pin);
++            *pu |= bit;
+         } else {
+-            s->gpio_pullup &= ~(1u << pin);
++            *pu &= ~bit;
+         }
+     }
+ }
+@@ -98,8 +130,53 @@ static const MemoryRegionOps iomux_ops = {
+     .endianness = DEVICE_LITTLE_ENDIAN,
+ };
+ 
++/* RTC IO pad registers with a pull-up enable bit (soc/rtc_io_reg.h) */
++static const struct { uint16_t off; uint8_t bit, gpio; } esp32_rtc_pullups[] = {
++    {0x84, 27, 25}, {0x88, 27, 26},                          /* PAD_DAC1, PAD_DAC2 */
++    {0x8c, 27, 33}, {0x8c, 22, 32},                          /* XTAL_32K_PAD: X32N, X32P */
++    {0x94, 27, 4},  {0x98, 27, 0},  {0x9c, 27, 2},  {0xa0, 27, 15},   /* TOUCH_PAD0-3 */
++    {0xa4, 27, 13}, {0xa8, 27, 12}, {0xac, 27, 14}, {0xb0, 27, 27},   /* TOUCH_PAD4-7 */
++};
++
++static uint64_t esp32_rtcio_read(void *opaque, hwaddr addr, unsigned int size)
++{
++    Esp32GpioState *s = ESP32_GPIO(opaque);
++    return addr / 4 < ARRAY_SIZE(s->rtcio_regs) ? s->rtcio_regs[addr / 4] : 0;
++}
++
++static void esp32_rtcio_write(void *opaque, hwaddr addr, uint64_t value, unsigned int size)
++{
++    Esp32GpioState *s = ESP32_GPIO(opaque);
++    if (addr / 4 >= ARRAY_SIZE(s->rtcio_regs)) {
++        return;
++    }
++    s->rtcio_regs[addr / 4] = (uint32_t)value;
++    s->rtc_pullup = s->rtc_pullup1 = 0;
++    for (int i = 0; i < ARRAY_SIZE(esp32_rtc_pullups); i++) {
++        if (s->rtcio_regs[esp32_rtc_pullups[i].off / 4] & (1u << esp32_rtc_pullups[i].bit)) {
++            int g = esp32_rtc_pullups[i].gpio;
++            if (g < 32) {
++                s->rtc_pullup |= 1u << g;
++            } else {
++                s->rtc_pullup1 |= 1u << (g - 32);
++            }
++        }
++    }
++}
++
++static const MemoryRegionOps rtcio_ops = {
++    .read  = esp32_rtcio_read,
++    .write = esp32_rtcio_write,
++    .endianness = DEVICE_LITTLE_ENDIAN,
++};
++
+ static void esp32_gpio_reset_hold(Object *obj, ResetType type)
+ {
++    Esp32GpioState *s = ESP32_GPIO(obj);
++
++    /* Outputs are released on reset; what drives the pins from outside stays */
++    s->gpio_out = s->gpio_enable = 0;
++    s->gpio_out1 = s->gpio_enable1 = 0;
+ }
+ 
+ static void esp32_gpio_realize(DeviceState *dev, Error **errp)
+@@ -123,7 +200,24 @@ static void esp32_gpio_init(Object *obj)
+                           TYPE_ESP32_GPIO ".iomux", 0x200);
+     sysbus_init_mmio(sbd, &s->iomux);
+ 
++    memory_region_init_io(&s->rtcio, obj, &rtcio_ops, s,
++                          TYPE_ESP32_GPIO ".rtcio", 0x400);
++    sysbus_init_mmio(sbd, &s->rtcio);
++
+     sysbus_init_irq(sbd, &s->irq);
++
++    /* Pin state for tools outside QEMU (QMP qom-get / qom-set) */
++    object_property_add_uint32_ptr(obj, "out", &s->gpio_out, OBJ_PROP_FLAG_READ);
++    object_property_add_uint32_ptr(obj, "enable", &s->gpio_enable, OBJ_PROP_FLAG_READ);
++    object_property_add_uint32_ptr(obj, "out1", &s->gpio_out1, OBJ_PROP_FLAG_READ);
++    object_property_add_uint32_ptr(obj, "enable1", &s->gpio_enable1, OBJ_PROP_FLAG_READ);
++    object_property_add_uint32_ptr(obj, "pullup", &s->gpio_pullup, OBJ_PROP_FLAG_READ);
++    object_property_add_uint32_ptr(obj, "pullup1", &s->gpio_pullup1, OBJ_PROP_FLAG_READ);
++    object_property_add_uint32_ptr(obj, "rtc-pullup", &s->rtc_pullup, OBJ_PROP_FLAG_READ);
++    object_property_add_uint32_ptr(obj, "ext-in", &s->ext_in, OBJ_PROP_FLAG_READWRITE);
++    object_property_add_uint32_ptr(obj, "ext-mask", &s->ext_mask, OBJ_PROP_FLAG_READWRITE);
++    object_property_add_uint32_ptr(obj, "ext-in1", &s->ext_in1, OBJ_PROP_FLAG_READWRITE);
++    object_property_add_uint32_ptr(obj, "ext-mask1", &s->ext_mask1, OBJ_PROP_FLAG_READWRITE);
+ }
+ 
+ static Property esp32_gpio_properties[] = {
+diff --git a/hw/xtensa/esp32.c b/hw/xtensa/esp32.c
+index c3cf32e..d609eb7 100644
+--- a/hw/xtensa/esp32.c
++++ b/hw/xtensa/esp32.c
+@@ -526,9 +526,25 @@ static void esp32_soc_realize(DeviceState *dev, Error **errp)
+     memory_region_add_subregion_overlap(sys_mem, esp32_memmap[ESP32_MEMREGION_FRAMEBUF].base, &s->rgb.vram, 0);
+ 
+     esp32_soc_add_unimp_device(sys_mem, "esp32.analog", DR_REG_ANA_BASE, 0x1000);
+-    esp32_soc_add_unimp_device(sys_mem, "esp32.rtcio", DR_REG_RTCIO_BASE, 0x400);
++    /* RTC IO pads (pull-ups of RTC-capable pins): handled by the GPIO model */
++    {
++        MemoryRegion *mr = sysbus_mmio_get_region(SYS_BUS_DEVICE(&s->gpio), 2);
++        MemoryRegion *mr_apb = g_new(MemoryRegion, 1);
++        memory_region_add_subregion_overlap(sys_mem, DR_REG_RTCIO_BASE, mr, 0);
++        memory_region_init_alias(mr_apb, OBJECT(&s->gpio), "mr-apb-rtcio", mr, 0, memory_region_size(mr));
++        memory_region_add_subregion_overlap(sys_mem, DR_REG_RTCIO_BASE - DR_REG_DPORT_APB_BASE + APB_REG_BASE,
++                                            mr_apb, 0);
++    }
+     esp32_soc_add_unimp_device(sys_mem, "esp32.rtcio", DR_REG_SENS_BASE, 0x400);
+-    esp32_soc_add_unimp_device(sys_mem, "esp32.iomux", DR_REG_IO_MUX_BASE, 0x2000);
++    /* IO_MUX (pull-ups, pin functions): handled by the GPIO model */
++    {
++        MemoryRegion *mr = sysbus_mmio_get_region(SYS_BUS_DEVICE(&s->gpio), 1);
++        MemoryRegion *mr_apb = g_new(MemoryRegion, 1);
++        memory_region_add_subregion_overlap(sys_mem, DR_REG_IO_MUX_BASE, mr, 0);
++        memory_region_init_alias(mr_apb, OBJECT(&s->gpio), "mr-apb-iomux", mr, 0, memory_region_size(mr));
++        memory_region_add_subregion_overlap(sys_mem, DR_REG_IO_MUX_BASE - DR_REG_DPORT_APB_BASE + APB_REG_BASE,
++                                            mr_apb, 0);
++    }
+     esp32_soc_add_unimp_device(sys_mem, "esp32.hinf", DR_REG_HINF_BASE, 0x1000);
+     esp32_soc_add_unimp_device(sys_mem, "esp32.slc", DR_REG_SLC_BASE, 0x1000);
+     esp32_soc_add_unimp_device(sys_mem, "esp32.slchost", DR_REG_SLCHOST_BASE, 0x1000);
+@@ -612,6 +628,38 @@ static void esp32_soc_init(Object *obj)
+     object_property_add_alias(obj, "serial2", OBJECT(&s->uart[2]), "chardev");
+ 
+     object_initialize_child(obj, "gpio", &s->gpio, TYPE_ESP32_GPIO);
++    /* ESP32 GPIO register map (Technical Reference Manual, GPIO chapter) */
++    s->gpio.out_off = 0x04;
++    s->gpio.out_w1ts_off = 0x08;
++    s->gpio.out_w1tc_off = 0x0c;
++    s->gpio.out1_off = 0x10;
++    s->gpio.out1_w1ts_off = 0x14;
++    s->gpio.out1_w1tc_off = 0x18;
++    s->gpio.enable_off = 0x20;
++    s->gpio.enable_w1ts_off = 0x24;
++    s->gpio.enable_w1tc_off = 0x28;
++    s->gpio.enable1_off = 0x2c;
++    s->gpio.enable1_w1ts_off = 0x30;
++    s->gpio.enable1_w1tc_off = 0x34;
++    s->gpio.in_off = 0x3c;
++    s->gpio.in1_off = 0x40;
++    /* IO_MUX per-pin registers (soc/esp32/include/soc/io_mux_reg.h) */
++    {
++        static const struct { uint8_t off, gpio; } iomux[] = {
++            {0x04, 36}, {0x08, 37}, {0x0c, 38}, {0x10, 39}, {0x14, 34}, {0x18, 35},
++            {0x1c, 32}, {0x20, 33}, {0x24, 25}, {0x28, 26}, {0x2c, 27}, {0x30, 14},
++            {0x34, 12}, {0x38, 13}, {0x3c, 15}, {0x40, 2},  {0x44, 0},  {0x48, 4},
++            {0x4c, 16}, {0x50, 17}, {0x54, 9},  {0x58, 10}, {0x5c, 11}, {0x60, 6},
++            {0x64, 7},  {0x68, 8},  {0x6c, 5},  {0x70, 18}, {0x74, 19}, {0x78, 20},
++            {0x7c, 21}, {0x80, 22}, {0x84, 3},  {0x88, 1},  {0x8c, 23}, {0x90, 24},
++        };
++        memset(s->gpio.iomux_pin, -1, sizeof(s->gpio.iomux_pin));
++        for (int i = 0; i < ARRAY_SIZE(iomux); i++) {
++            s->gpio.iomux_pin[iomux[i].off / 4] = iomux[i].gpio;
++        }
++        s->gpio.iomux_mapped = true;
++        s->gpio.num_gpios = 40;
++    }
+ 
+     object_initialize_child(obj, "dport", &s->dport, TYPE_ESP32_DPORT);
+ 
+diff --git a/include/hw/gpio/esp32_gpio.h b/include/hw/gpio/esp32_gpio.h
+index 39d8733..ef6fa86 100644
+--- a/include/hw/gpio/esp32_gpio.h
++++ b/include/hw/gpio/esp32_gpio.h
+@@ -25,6 +25,7 @@ typedef struct Esp32GpioState {
+ 
+     MemoryRegion iomem;
+     MemoryRegion iomux;
++    MemoryRegion rtcio;     /* ESP32 RTC IO pads: pull-ups of RTC-capable pins */
+     qemu_irq irq;
+     uint32_t strap_mode;
+     uint32_t strap_offset;
+@@ -41,6 +42,29 @@ typedef struct Esp32GpioState {
+     uint32_t enable_w1tc_off;
+     uint32_t in_off;        /* GPIO_IN_REG offset */
+ 
++    /* Second bank (GPIO32-39 on the ESP32) */
++    uint32_t gpio_out1;
++    uint32_t gpio_enable1;
++    uint32_t out1_off, out1_w1ts_off, out1_w1tc_off;
++    uint32_t enable1_off, enable1_w1ts_off, enable1_w1tc_off;
++    uint32_t in1_off;
++
++    /* Pins driven from outside QEMU (QOM properties "ext-in", "ext-mask",
++     * "ext-in1", "ext-mask1"): an input pin in the mask reads the level in
++     * ext-in instead of its pull-up state. */
++    uint32_t ext_in, ext_mask;
++    uint32_t ext_in1, ext_mask1;
++    uint32_t gpio_pullup1;  /* pull-ups of GPIO32-39 */
++
++    /* IO_MUX register layout: on the ESP32 the per-pin registers are not in
++     * GPIO order, so iomux_pin[offset / 4] gives the GPIO (-1: none). */
++    bool iomux_mapped;
++    int8_t iomux_pin[64];
++
++    /* RTC IO registers (ESP-IDF sets the pull-ups of RTC-capable pins here) */
++    uint32_t rtcio_regs[256];
++    uint32_t rtc_pullup, rtc_pullup1;
++
+     /* IO_MUX state */
+     uint32_t iomux_regs[ESP_GPIO_MAX_PINS];
+     uint32_t num_gpios;

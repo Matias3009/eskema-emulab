@@ -21,6 +21,8 @@ const app = {
   disasmAt: 0,
   disasmBps: '',
   ioBuilt: false,
+  lab: 'attiny85',          // one microcontroller per lab: 'attiny85' or 'esp32'
+  uartNext: -1,
 };
 
 // ------------------------------------------------------------------ utils
@@ -60,14 +62,12 @@ function setHidden(node, h) { if (node.hidden !== h) node.hidden = h; }
 // reliable signal (Firefox does not always focus a <select> on click), so we
 // also track the pointer and keep it "busy" for a moment after it closes.
 function guardSelect(sel) {
-    /*
-  // Closing a popup without choosing may fire neither change nor blur, so the
-  // busy state also expires on its own after a few seconds.
-  const busy = () => { sel._busyUntil = performance.now() + 8000; };
-  const idle = () => { sel._busyUntil = performance.now() + 600; };
-  for (const ev of ['pointerdown', 'mousedown', 'focus', 'keydown']) sel.addEventListener(ev, busy);
+  // Busy from the press until a choice is made or focus leaves, at most 1.5 s
+  // (closing the popup without choosing may fire neither change nor blur).
+  const busy = () => { sel._busyUntil = performance.now() + 1500; };
+  const idle = () => { sel._busyUntil = 0; };
+  for (const ev of ['pointerdown', 'mousedown', 'keydown']) sel.addEventListener(ev, busy);
   for (const ev of ['change', 'input', 'blur']) sel.addEventListener(ev, idle);
-    */
 }
 function setSelect(sel, value) {
   if ((sel._busyUntil ?? 0) > performance.now() || document.activeElement === sel) return;
@@ -85,6 +85,7 @@ function setupSchematic() {
     onLive: () => { if (app.snap?.sim) applyCircuit(app.snap.sim); },
     onSelect: (sel) => renderInspector(sel),
     onView: (v) => setText($('#zoom-label'), `${Math.round(v.k * 100)}%`),
+    onNotice: (msg) => toast(msg),
     onTool: (t) => {
       $('#tool-move').setAttribute('aria-pressed', String(t === 'move'));
       $('#tool-hand').setAttribute('aria-pressed', String(t === 'hand'));
@@ -99,7 +100,7 @@ function setupSchematic() {
   $('#export').addEventListener('click', exportCircuit);
   $('#import').addEventListener('click', () => $('#import-file').click());
   $('#import-file').addEventListener('change', importCircuit);
-  $('#clear').addEventListener('click', () => { if (confirm('Remove every part except the ATtiny85?')) sch.clear(); });
+  $('#clear').addEventListener('click', () => { if (confirm(`Remove every part except the ${app.lab === 'esp32' ? 'ESP32' : 'ATtiny85'}?`)) sch.clear(); });
   renderInspector(null);
 }
 
@@ -109,7 +110,7 @@ function setupSchematic() {
 function setupPalette() {
   for (const btn of document.querySelectorAll('[data-add]')) {
     const name = btn.textContent.trim();
-    btn.title = `Drag ${name === 'LED' ? 'an' : 'a'} ${name} onto the schematic`;
+    btn.title = `Drag ${/^(LED|ESP|AT)/.test(name) ? 'an' : 'a'} ${name} onto the schematic`;
     btn.addEventListener('pointerdown', (e) => startPaletteDrag(e, btn));
     btn.addEventListener('click', (e) => { if (e.detail === 0) sch.add(btn.dataset.add); });
   }
@@ -231,7 +232,7 @@ function openCode(id) {
   app.codeId = id;
   const ta = $('#code-text');
   ta.value = p.code || '';
-  setText($('#code-title'), `${p.id} · ${p.name || 'script'} — mmcode`);
+  setText($('#code-title'), `${p.id} · ${p.type === 'esp32' ? 'ESP32-WROOM-32' : p.name || 'script'} — mmcode`);
   updateGutter();
   showCodeError(app.snap?.dev_errors?.[id] || '');
   $('#code-dialog').showModal();
@@ -259,7 +260,7 @@ async function runCode() {
   if (!p) return;
   const code = $('#code-text').value;
   sch.setProp(p.id, 'code', code);              // kept in the circuit file
-  const r = await api('/api/device', { id: p.id, pins: p.pins, code });
+  const r = await api('/api/device', { id: p.id, type: p.type, pins: p.pins, code });
   showCodeError(r.ok ? '' : r.error);
   toast(r.ok ? `${p.id}: compiled, running` : `${p.id}: compile error (the previous program keeps running)`);
 }
@@ -309,7 +310,7 @@ function setupCode() {
   $('#code-restart').addEventListener('click', () => app.codeId && api('/api/devreset', { id: app.codeId }));
   $('#code-template').addEventListener('click', () => {
     const p = sch.part(app.codeId);
-    if (p && confirm('Replace the code with the template?')) { ta.value = Schematic.scriptTemplate(p.pins, p.id); updateGutter(); }
+    if (p && confirm('Replace the code with the template?')) { ta.value = Schematic.templateFor(p); updateGutter(); }
   });
   $('#code-close').addEventListener('click', () => closeCode());
   $('#code-dialog').addEventListener('cancel', (e) => closeCode(e));   // Esc
@@ -378,9 +379,9 @@ function applyCircuit(sim) {
   // that the server has only just started).
   const devs = sim.devices || [];
   const linkKey = JSON.stringify([r.links, r.devLinks]);
-  const mismatch = r.links.some((g, n) => (sim.pins[n].link || 0) !== g)
-    || devs.some((d) => (r.devLinks[d.id] || []).some((g, i) => d.pins[i] && d.pins[i].group !== g));
-  if (linkKey !== app.linksKey || (mismatch && now - app.linksAt > 400)) {
+  const mismatch = r.links.some((g, n) => sim.pins[n] && (sim.pins[n].link || 0) !== g)
+    || devs.some((d) => (r.devLinks[d.id] || []).some((g, i) => ((d.pins[i] && d.pins[i].group) || 0) !== g));
+  if (app.lab === 'attiny85' && (linkKey !== app.linksKey || (mismatch && now - app.linksAt > 400))) {
     app.linksKey = linkKey;
     app.linksAt = now;
     api('/api/links', { groups: r.links, devices: r.devLinks });
@@ -389,8 +390,7 @@ function applyCircuit(sim) {
   // Script part inputs driven by the circuit (buttons, pots, rails).
   for (const d of devs) {
     (r.devDrives[d.id] || []).forEach((want, i) => {
-      const dp = d.pins[i];
-      if (!dp) return;
+      const dp = d.pins[i] || { drive: 'float', volts: 0 };   // null = idle pin
       want = want || { drive: 'float', volts: 0 };
       const key = want.drive === 'analog' ? `analog:${want.volts.toFixed(2)}` : want.drive;
       const cur = dp.drive === 'analog' ? `analog:${dp.volts.toFixed(2)}` : dp.drive;
@@ -447,6 +447,16 @@ const HELP = [
   ['Script part', 'drag it in, set its pins, then ✎ Edit code (mmcode)'],
 ];
 
+function helpRows() {
+  if (app.lab === 'esp32') {
+    return HELP.filter(([k]) => k !== 'Script part').concat([
+      ['ESP32', 'real firmware in QEMU: pick or upload a merged .bin, or Build an espressif32 project'],
+      ['Serial', 'UART0 terminal below: type a line and Send'],
+    ]);
+  }
+  return HELP.concat([['Labs', 'one microcontroller per lab: switch to the ESP32 lab at the top left']]);
+}
+
 function renderInspector(sel) {
   const box = $('#inspector');
   box.replaceChildren();
@@ -458,7 +468,7 @@ function renderInspector(sel) {
   };
   if (!sel) {
     const dl = el('dl', { class: 'help' }, box);
-    for (const [k, v] of HELP) { el('dt', { text: k }, dl); el('dd', { text: v }, dl); }
+    for (const [k, v] of helpRows()) { el('dt', { text: k }, dl); el('dd', { text: v }, dl); }
     return;
   }
   if (sel.kind === 'wire') {
@@ -479,8 +489,13 @@ function renderInspector(sel) {
   const field = (label) => { const f = el('label', { class: 'insp-field' }, box); el('span', { text: label }, f); return f; };
   switch (p.type) {
     case 'mcu':
-      el('p', { class: 'muted small', text: 'Pin states update live. Wire its pins to parts; VCC and GND pins are powered.' }, box);
-      return;
+      el('p', { class: 'muted small', text: 'The emulated chip: pin states update live. Wire its pins to parts; VCC and GND pins are powered. You can delete it for circuits without an ATtiny85 and drag it back from the palette.' }, box);
+      break;
+    case 'esp32': {
+      if (app.lab === 'esp32') { renderEsp32Inspector(p, box); break; }
+      el('p', { class: 'muted small', text: 'ESP32 parts belong to the ESP32 lab (choose it at the top left).' }, box);
+      break;
+    }
     case 'led': {
       const f = field('Color');
       const sw = el('div', { class: 'swatches' }, f);
@@ -505,7 +520,9 @@ function renderInspector(sel) {
       const r = el('input', { type: 'range', min: 0, max: 100, step: 1, value: Math.round((p.pos ?? 0.5) * 100) }, f);
       const out = el('span', { class: 'mono small', text: `${r.value}%` }, f);
       r.addEventListener('input', () => { out.textContent = `${r.value}%`; sch.setProp(p.id, 'pos', Number(r.value) / 100); });
-      el('p', { class: 'muted small', text: 'Ends to VCC and GND, wiper (W) to an ADC pin: PB2, PB3, PB4 or PB5.' }, box);
+      el('p', { class: 'muted small', text: app.lab === 'esp32'
+        ? 'Ends to 3V3 and GND, wiper (W) to a GPIO. QEMU has no ESP32 ADC model, so the pin reads the wiper as a digital level (above 1.65 V = 1).'
+        : 'Ends to VCC and GND, wiper (W) to an ADC pin: PB2, PB3, PB4 or PB5.' }, box);
       break;
     }
     case 'switch': {
@@ -543,6 +560,84 @@ function renderInspector(sel) {
   actions(p);
 }
 
+
+// The ESP32 of the ESP32 lab: real firmware in Espressif's QEMU.
+function renderEsp32Inspector(p, box) {
+  const sim = app.snap?.sim || {};
+  const dv = (sim.devices || [])[0];
+  const dl = el('dl', { class: 'help' }, box);
+  const row = (k, v) => { el('dt', { text: k }, dl); el('dd', { class: 'mono', text: v }, dl); };
+  row('Firmware', app.snap?.program || '—');
+  row('Status', dv ? dv.status : '—');
+  row('GPIO', sim.gpio ? 'live (patched QEMU)' : 'not available');
+  const acts = el('div', { class: 'insp-actions' }, box);
+  el('button', { class: 'btn', type: 'button', text: '⟲ Reset (EN)' }, acts).addEventListener('click', () => api('/api/control', { action: 'reset' }));
+  if (!sim.qemu) {
+    el('p', { class: 'esp-note', text: 'Espressif QEMU was not found. Build it with tools/build_qemu_esp32.sh (it adds the GPIO model), or pass --qemu to the server.' }, box);
+  } else if (!sim.gpio) {
+    el('p', { class: 'esp-note', text: 'This QEMU has no ESP32 GPIO model, so the firmware runs and talks on the serial terminal but its pins do not move. Build the patched QEMU with tools/build_qemu_esp32.sh to wire LEDs and buttons.' }, box);
+  }
+  el('p', { class: 'muted small', text: 'Runs a merged flash image (bootloader at 0x1000) or the PlatformIO build of an espressif32 project, in real time. Pins update about 200 times a second; LED brightness follows the recent duty. Wi-Fi, Bluetooth, ADC and touch are not emulated. EN low holds the chip in reset. GPIO34–39 are input-only; GPIO6–11 are the module\'s flash.' }, box);
+}
+
+// ------------------------------------------------------------------- serial
+// UART0 of the ESP32 lab: polled from /api/uart, typed lines sent back.
+const UART_MAX = 200000;          // characters kept in the terminal
+async function uartPoll() {
+  if (app.lab !== 'esp32') return;
+  try {
+    const r = await api(`/api/uart?since=${app.uartNext}`);
+    if (r.ok) {
+      const out = $('#uart-out');
+      if (r.reset) out.textContent = '';
+      if (r.text) uartAppend(r.text.replace(/\r\n?/g, '\n'));
+      app.uartNext = r.next;
+    }
+  } catch (err) { /* the state poll reports a lost connection */ }
+  setTimeout(uartPoll, document.hidden ? 1000 : 150);
+}
+
+function uartAppend(text, cls) {
+  const out = $('#uart-out');
+  const atEnd = out.scrollHeight - out.scrollTop - out.clientHeight < 24;
+  if (cls) el('span', { class: cls, text }, out);
+  else out.append(text);
+  if (out.textContent.length > UART_MAX) out.textContent = out.textContent.slice(-UART_MAX * 0.8);
+  if (atEnd) out.scrollTop = out.scrollHeight;
+}
+
+function setupSerial() {
+  $('#uart-clear').addEventListener('click', () => { $('#uart-out').textContent = ''; });
+  $('#uart-form').addEventListener('submit', async (e) => {
+    e.preventDefault();
+    const input = $('#uart-in');
+    const text = input.value + ({ lf: '\n', crlf: '\r\n', cr: '\r' }[$('#uart-eol').value] || '');
+    if (!text) return;
+    const r = await api('/api/uart', { text });
+    if (!r.ok) { showError(r.error, true); return; }
+    uartAppend(`» ${input.value}\n`, 'sent');
+    input.value = '';
+  });
+}
+
+// ------------------------------------------------------------------- labs
+async function setupLab() {
+  const r = await api('/api/lab');
+  app.lab = r.board === 'esp32' ? 'esp32' : 'attiny85';
+  document.body.classList.add(`lab-${app.lab}`);
+  Schematic.setLab(app.lab);
+  const sel = $('#lab');
+  sel.value = app.lab;
+  sel.addEventListener('change', async () => {
+    sel.disabled = true;
+    toast(`Starting the ${sel.value === 'esp32' ? 'ESP32' : 'ATtiny85'} lab…`);
+    const res = await api('/api/lab', { board: sel.value });
+    if (!res.ok) { showError(res.error, true); sel.value = app.lab; sel.disabled = false; return; }
+    location.reload();
+  });
+  $('#upload').accept = app.lab === 'esp32' ? '.bin' : '.hex,.elf,.bin';
+  $('#upload-btn').title = app.lab === 'esp32' ? 'Load a merged ESP32 flash image (.bin)' : 'Load your own .hex / .elf';
+}
 
 // ------------------------------------------------------------------- pins
 function buildPinTable() {
@@ -624,52 +719,246 @@ function updatePins(sim) {
   });
 }
 
-// ----------------------------------------------------------- Logic Analyzer
+// ----------------------------------------------------------- Logic analyzer
+// Exact pin edges (ns, from the emulator) drawn as waveforms. Tracing runs only
+// while the analyzer is shown; the server keeps the edges and the levels at
+// the start of its buffer, and this page fetches them incrementally.
+const LA_PHYS = [5, 6, 7, 2, 3, 1];
+const la = {
+  on: false, next: -1, ch: [], nowNs: 0, lost: 0,
+  span: 1e7, hold: false, end: 0, hover: null, drag: null,
+  busy: false, dirty: true, colors: null, timer: 0,
+};
 
-const canvas_analyzer = $('#lanalyzer');
-const ctx_analyzer = canvas_analyzer.getContext('2d');
-
-ctx_analyzer.imageSmoothingEnabled = false;
-ctx_analyzer.webkitImageSmoothingEnabled = false;
-ctx_analyzer.mozImageSmoothingEnabled = false;
-
-canvas_analyzer.classList.add('hide_e');
-var draw_h = [];
-
-function updateAnalyzer(sim)
-{
-    if (canvas_analyzer.classList.contains("hide_e"))
-    {
-	return;
-    }
-    
-    ctx_analyzer.fillStyle = "#000000";
-    ctx_analyzer.rect(0,0, canvas_analyzer.width, canvas_analyzer.height);
-    ctx_analyzer.fill();
-
-    draw_h.push(sim.pins);
-    if (draw_h.length > 20)
-    {
-	draw_h.shift();
-    }
-
-    ctx_analyzer.fillStyle = "#FFFF00";
-    
-    for (let x = 0; x < draw_h[0].length; x++)
-    {
-	for (let i = 0; i < draw_h.length; i++)
-	{
-	    ctx_analyzer.fillRect(
-		i * (canvas_analyzer.width/draw_h.length),
-		(x+1) * (canvas_analyzer.height/draw_h[0].length)-(draw_h[i][x].volts*2)+1,
-		(canvas_analyzer.width/draw_h.length),
-		(draw_h[i][x].volts*2)+1
-	    );
-	}
-    }
-
+function laColors() {
+  const probe = el('span', {}, document.body);
+  const get = (v) => { probe.style.color = `var(${v})`; return getComputedStyle(probe).color; };
+  const c = { bg: get('--la-bg'), grid: get('--la-grid'), text: get('--la-text'), cursor: get('--la-cursor'),
+              ch: [0, 1, 2, 3, 4, 5].map((i) => get(`--la-ch${i}`)) };
+  probe.remove();
+  return c;
 }
 
+function laReset(levels, t0) {
+  la.ch = levels.map((v) => ({ t: [t0], v: [v] }));   // each channel starts with its level at t0
+}
+
+function laShow(on) {
+  la.on = on;
+  setHidden($('#la-body'), !on);
+  $('#la-toggle').textContent = on ? 'Hide' : 'Show';
+  $('#la-toggle').setAttribute('aria-expanded', String(on));
+  clearInterval(la.timer);
+  if (on) {
+    la.next = -1;
+    la.colors = laColors();
+    api('/api/trace', { on: true }).then(laFetch);
+    la.timer = setInterval(laFetch, 100);
+    requestAnimationFrame(laDraw);
+  } else {
+    api('/api/trace', { on: false });
+  }
+}
+
+async function laFetch() {
+  if (!la.on || la.busy) return;
+  la.busy = true;
+  try {
+    for (let more = true; more;) {
+      const r = await api(`/api/trace?since=${la.next}`);
+      if (!r.ok) return;
+      if (!r.on) { await api('/api/trace', { on: true }); la.next = -1; return; }  // server switched it off
+      if (r.reset) laReset(r.levels, r.t0);
+      const e = r.edges;
+      for (let i = 0; i < e.length; i += 3) {
+        const c = la.ch[e[i + 1]];
+        if (c && e[i] >= c.t[c.t.length - 1]) { c.t.push(e[i]); c.v.push(e[i + 2]); }
+      }
+      la.next = r.next;
+      la.nowNs = Math.max(r.now_ns, la.nowNs);
+      la.lost = r.lost;
+      more = r.more;
+      la.dirty = true;
+    }
+    for (const c of la.ch) if (c.t.length > 400000) { c.t.splice(0, 100000); c.v.splice(0, 100000); }
+  } finally {
+    la.busy = false;
+  }
+}
+
+// index of the last edge at or before t
+function laFind(arr, t) {
+  let lo = 0, hi = arr.length - 1;
+  if (hi < 0 || arr[0] > t) return -1;
+  while (lo < hi) { const m = (lo + hi + 1) >> 1; if (arr[m] <= t) lo = m; else hi = m - 1; }
+  return lo;
+}
+
+function laFmtTime(ns) {
+  const a = Math.abs(ns);
+  if (a >= 1e9) return `${(ns / 1e9).toFixed(a >= 1e10 ? 1 : 2)} s`;
+  if (a >= 1e6) return `${(ns / 1e6).toFixed(a >= 1e7 ? 1 : 2)} ms`;
+  if (a >= 1e3) return `${(ns / 1e3).toFixed(a >= 1e4 ? 1 : 2)} µs`;
+  return `${Math.round(ns)} ns`;
+}
+function laFmtHz(hz) { return hz >= 1e6 ? `${(hz / 1e6).toFixed(2)} MHz` : hz >= 1e3 ? `${(hz / 1e3).toFixed(2)} kHz` : `${hz.toFixed(1)} Hz`; }
+
+function laDraw() {
+  if (!la.on) return;
+  requestAnimationFrame(laDraw);
+  // (the live view ends where the fetched edges are complete: la.nowNs from /api/trace)
+  if (!la.dirty || !la.ch.length) return;
+  la.dirty = false;
+
+  const cv = $('#la-canvas'), ctx = cv.getContext('2d');
+  const dpr = window.devicePixelRatio || 1, W = cv.clientWidth, H = cv.clientHeight;
+  if (cv.width !== Math.round(W * dpr) || cv.height !== Math.round(H * dpr)) { cv.width = Math.round(W * dpr); cv.height = Math.round(H * dpr); }
+  ctx.setTransform(dpr, 0, 0, dpr, 0, 0);
+  const c = la.colors;
+  const L = 46, R = 6, T = 16, plotW = Math.max(10, W - L - R);
+  const rowH = (H - T - 4) / la.ch.length;
+  const tEnd = la.hold ? la.end : la.nowNs, tStart = tEnd - la.span;
+  const nsPerPx = la.span / plotW;
+  la.view = { tStart, L, plotW, nsPerPx };
+
+  ctx.fillStyle = c.bg;
+  ctx.fillRect(0, 0, W, H);
+  ctx.font = '10px ' + getComputedStyle(document.body).getPropertyValue('--font-mono');
+  ctx.textBaseline = 'middle';
+
+  // time grid: 10 divisions, labelled relative to the right edge
+  ctx.strokeStyle = c.grid;
+  ctx.lineWidth = 1;
+  ctx.fillStyle = c.text;
+  ctx.textAlign = 'center';
+  for (let k = 0; k <= 10; k++) {
+    const x = Math.round(L + plotW * k / 10) + 0.5;
+    ctx.beginPath(); ctx.moveTo(x, T); ctx.lineTo(x, H); ctx.stroke();
+    if (k % 2 === 0 && k > 0) ctx.fillText(k === 10 ? (la.hold ? 'held' : 'now') : `-${laFmtTime(la.span * (10 - k) / 10)}`, Math.min(x, W - 18), 7);
+  }
+
+  la.ch.forEach((ch, i) => {
+    const y0 = T + i * rowH, yHi = y0 + rowH * 0.22, yLo = y0 + rowH * 0.78, col = c.ch[i];
+    ctx.strokeStyle = c.grid;
+    ctx.beginPath(); ctx.moveTo(0, Math.round(y0) + 0.5); ctx.lineTo(W, Math.round(y0) + 0.5); ctx.stroke();
+    ctx.textAlign = 'left';
+    ctx.fillStyle = col;
+    ctx.fillText(`PB${i}`, 4, (yHi + yLo) / 2 - 5);
+    ctx.fillStyle = c.text;
+    ctx.fillText(`pin ${LA_PHYS[i]}`, 4, (yHi + yLo) / 2 + 7);
+
+    // waveform, one pass over the edges with a pointer per pixel column
+    let j = laFind(ch.t, tStart);
+    let lvl = j >= 0 ? ch.v[j] : ch.v[0];
+    j = Math.max(j + 1, 0);
+    let high = 0, rises = 0, tPrev = tStart, firstRise = 0, lastRise = 0;
+    const fill = [];                       // [x0, x1] spans at level 1
+    ctx.strokeStyle = col;
+    ctx.lineWidth = 1.5;
+    ctx.beginPath();
+    let x = L, runLevel = lvl, runStart = L;
+    ctx.moveTo(L, lvl ? yHi : yLo);
+    for (let px = 0; px < plotW; px++) {
+      const te = tStart + (px + 1) * nsPerPx;
+      let edges = 0;
+      while (j < ch.t.length && ch.t[j] <= te) {
+        if (ch.t[j] >= tStart) {
+          if (lvl) high += ch.t[j] - tPrev;
+          tPrev = ch.t[j];
+          if (!lvl && ch.v[j]) { if (!rises) firstRise = ch.t[j]; lastRise = ch.t[j]; rises++; }
+          if (ch.v[j] !== lvl) edges++;
+        }
+        lvl = ch.v[j];
+        j++;
+      }
+      x = L + px + 1;
+      if (edges) {
+        if (runLevel) fill.push([runStart, x - 1]);
+        ctx.lineTo(x - 0.5, runLevel ? yHi : yLo);
+        ctx.lineTo(x - 0.5, runLevel ? yLo : yHi);        // the edge (or a burst of edges)
+        if (edges > 1) ctx.lineTo(x - 0.5, runLevel ? yHi : yLo);
+        ctx.lineTo(x - 0.5, lvl ? yHi : yLo);
+        runLevel = lvl;
+        runStart = x - 0.5;
+      }
+      if (te > tEnd) break;
+    }
+    ctx.lineTo(L + plotW, runLevel ? yHi : yLo);
+    ctx.stroke();
+    if (runLevel) fill.push([runStart, L + plotW]);
+    if (lvl) high += tEnd - tPrev;
+    ctx.globalAlpha = 0.14;
+    ctx.fillStyle = col;
+    for (const [a, b] of fill) ctx.fillRect(a, yHi, b - a, yLo - yHi);
+    ctx.globalAlpha = 1;
+
+    // measurements over the visible window
+    const duty = Math.max(0, Math.min(1, high / la.span));
+    // frequency from the first to the last rising edge in view (exact for steady signals)
+    const txt = rises >= 2 ? `${laFmtHz((rises - 1) / ((lastRise - firstRise) / 1e9))} · ${(duty * 100).toFixed(1)}%`
+      : rises === 1 || duty % 1 ? `${(duty * 100).toFixed(1)}% high` : (lvl ? 'high' : 'low');
+    ctx.textAlign = 'right';
+    ctx.fillStyle = c.text;
+    ctx.fillText(txt, W - R - 2, y0 + 7);
+  });
+
+  // hover cursor
+  if (la.hover != null && la.hover >= L) {
+    const xh = Math.round(la.hover) + 0.5, th = tStart + (la.hover - L) * nsPerPx;
+    ctx.strokeStyle = c.cursor;
+    ctx.lineWidth = 1;
+    ctx.beginPath(); ctx.moveTo(xh, T); ctx.lineTo(xh, H); ctx.stroke();
+    const label = la.hold ? `t = ${laFmtTime(th)}` : `${laFmtTime(th - tEnd)}`;
+    ctx.fillStyle = c.cursor;
+    ctx.textAlign = xh > W - 80 ? 'right' : 'left';
+    ctx.fillText(label, xh + (xh > W - 80 ? -4 : 4), T + 8);
+  }
+  setText($('#la-info'), la.lost ? `⚠ ${la.lost} edges dropped (too fast to keep up)` : 'Wheel: zoom · drag: pan · exact edge times from the emulator');
+}
+
+function setupAnalyzer() {
+  $('#la-toggle').addEventListener('click', () => laShow(!la.on));
+  $('#la-span').addEventListener('change', (e) => { la.span = Number(e.target.value); la.dirty = true; });
+  const setHold = (on) => {
+    la.hold = on;
+    if (on) la.end = la.nowNs;
+    $('#la-hold').setAttribute('aria-pressed', String(on));
+    la.dirty = true;
+  };
+  $('#la-hold').addEventListener('click', () => setHold(!la.hold));
+  $('#la-clear').addEventListener('click', () => { la.next = -1; api('/api/trace', { on: false }).then(() => api('/api/trace', { on: true })).then(laFetch); });
+  const cv = $('#la-canvas');
+  cv.addEventListener('wheel', (e) => {             // zoom around the pointer
+    e.preventDefault();
+    if (!la.view) return;
+    const x = e.offsetX, tAt = la.view.tStart + (x - la.view.L) * la.view.nsPerPx;
+    const f = Math.pow(1.0018, e.deltaY);
+    const span = Math.min(6e10, Math.max(2e3, la.span * f));
+    if (!la.hold && x < la.view.L + la.view.plotW * 0.95) setHold(true);
+    if (la.hold) la.end = tAt + (la.span - (x - la.view.L) * la.view.nsPerPx) * (span / la.span);
+    la.span = span;
+    la.dirty = true;
+  }, { passive: false });
+  cv.addEventListener('pointerdown', (e) => {
+    cv.setPointerCapture(e.pointerId);
+    la.drag = { x: e.offsetX, end: la.hold ? la.end : la.nowNs };
+    cv.classList.add('dragging');
+  });
+  cv.addEventListener('pointermove', (e) => {
+    la.hover = e.offsetX;
+    if (la.drag && la.view && Math.abs(e.offsetX - la.drag.x) > 2) {
+      if (!la.hold) setHold(true);
+      la.end = Math.min(la.nowNs, la.drag.end - (e.offsetX - la.drag.x) * la.view.nsPerPx);
+    }
+    la.dirty = true;
+  });
+  const up = () => { la.drag = null; cv.classList.remove('dragging'); };
+  cv.addEventListener('pointerup', up);
+  cv.addEventListener('pointercancel', up);
+  cv.addEventListener('pointerleave', () => { la.hover = null; la.dirty = true; });
+  new ResizeObserver(() => { la.dirty = true; }).observe(cv);
+  matchMedia('(prefers-color-scheme: dark)').addEventListener('change', () => { if (la.on) { la.colors = laColors(); la.dirty = true; } });
+}
 
 // -------------------------------------------------------------------- cpu
 function updateCpu(sim) {
@@ -886,7 +1175,7 @@ function setupHeader() {
   document.addEventListener('keydown', (e) => {
     if (e.target.closest('input, select, textarea') || e.ctrlKey || e.metaKey || e.altKey) return;
     if (e.key === ' ') { e.preventDefault(); $('#run').click(); }
-    else if (e.key === 's') $('#step').click();
+    else if (e.key === 's') { if (app.lab === 'attiny85') $('#step').click(); }
     else if (e.key === 'r' || e.key === 'R') sch.rotateSelected();
     else if (e.key === 'b' || e.key === 'B') { if (app.snap?.build?.available) startBuild(); }
     else if (e.key === 'v' || e.key === 'V') sch.setTool('move');
@@ -902,25 +1191,27 @@ async function poll() {
     try {
 	const snap = await api('/api/state');
 	app.snap = snap;
+	if (snap.board && snap.board !== app.lab) { location.reload(); return; }   // lab switched elsewhere
 	const sim = snap.sim;
 	if (sim && sim.pins) {
 	    updateHeader(snap);
 	    updateBuild(snap.build);
 	    sch.paintPins(sim);     // schematic: every frame (20 Hz)
 	    sch.paintDevices(sim, snap.dev_errors);
-	    updateScriptViews(snap);
 	    applyCircuit(sim);
-	    updatePins(sim);
-	    updateAnalyzer(sim);
-	    // Text panels: 5 Hz while running (unreadable faster anyway), every frame when paused.
-	    const now = performance.now();
-	    if (!snap.running || now - (app.panelsAt || 0) > 200) {
-		app.panelsAt = now;
-		updateCpu(sim);
-		updateVars(sim);
-		updateIo(sim);
+	    if (app.lab === 'attiny85') {           // the ESP32 lab has no AVR panels
+		updateScriptViews(snap);
+		updatePins(sim);
+		// Text panels: 5 Hz while running (unreadable faster anyway), every frame when paused.
+		const now = performance.now();
+		if (!snap.running || now - (app.panelsAt || 0) > 200) {
+		    app.panelsAt = now;
+		    updateCpu(sim);
+		    updateVars(sim);
+		    updateIo(sim);
+		}
+		updateDisasm(snap);
 	    }
-	    updateDisasm(snap);
 	}
 	if (snap.program) {
 	    const ps = $('#program');
@@ -946,5 +1237,9 @@ setupSchematic();
 setupTheme();
 setupBuild();
 setupCode();
+setupAnalyzer();
+setupSerial();
 buildPinTable();
-Promise.all([loadPrograms(), api('/api/circuit').then((r) => sch.load(r.circuit))]).then(poll);
+setupLab()
+  .then(() => Promise.all([loadPrograms(), api('/api/circuit').then((r) => sch.load(r.circuit))]))
+  .then(() => { poll(); uartPoll(); });

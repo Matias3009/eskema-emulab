@@ -30,5 +30,12 @@ if command -v python3 >/dev/null 2>&1; then               # script parts (mmcode
     echo "test_devices.py              FAIL"; echo "$out" | sed 's/^/    /'; fail=1
   fi
 fi
+if command -v python3 >/dev/null 2>&1; then               # ESP32 lab (QEMU; skipped if not installed)
+  if out=$(python3 tests/test_esp32.py 2>&1); then
+    printf '%-28s ok   (%s)\n' "test_esp32.py" "$(echo "$out" | tail -1)"
+  else
+    echo "test_esp32.py                FAIL"; echo "$out" | sed 's/^/    /'; fail=1
+  fi
+fi
 [ $fail -eq 0 ] && echo "all testbenches passed" || echo "some testbenches FAILED"
 exit $fail

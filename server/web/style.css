@@ -391,12 +391,45 @@ td    { padding: 5px 6px; border-bottom: 1px solid color-mix(in srgb, var(--line
   .code-help { display: none; }
 }
 
-#lanalyzer
-{
-    width: 100%;
-    height: 500px;
+/* Logic analyzer */
+.la-card .card-head  { align-items: center; }
+.la-toggle           { margin-left: auto; padding: 3px 10px; font-size: var(--fs-small); }
+.la-tools            { display: flex; align-items: center; gap: 8px; flex-wrap: wrap; margin-bottom: 8px; }
+.la-tools .btn       { padding: 4px 10px; font-size: var(--fs-small); }
+.la-tools .btn[aria-pressed="true"] { background: var(--accent); border-color: var(--accent); color: var(--accent-text); }
+.la-span             { display: flex; align-items: center; gap: 6px; color: var(--muted); font-size: var(--fs-small); }
+.la-span select      { padding: 3px 6px; font-size: var(--fs-small); }
+.la-canvas {
+  display: block; width: 100%; height: var(--la-height);
+  border: 1px solid var(--line); border-radius: var(--radius-cell);
+  cursor: crosshair; touch-action: none;
 }
-.hide_e
-{
-    display: none;
+.la-canvas.dragging  { cursor: grabbing; }
+.la-info             { margin-top: 6px; min-height: 1.4em; }
+
+/* Boards (ESP32-WROOM-32) */
+.sch .ink.antenna      { fill: color-mix(in srgb, var(--sch-ink) 7%, transparent); stroke-dasharray: 3 3; }
+.sch .stub.off         { opacity: .35; }
+.sch .pinname.off      { opacity: .4; font-weight: 400; }
+.sch .pinname.inonly   { font-style: italic; fill: var(--muted); }
+
+/* 12. Labs: one microcontroller per lab --------------------------------- */
+body.lab-esp32 .avr-only,
+body.lab-attiny85 .esp-only { display: none !important; }
+body.lab-esp32 .layout { grid-template-areas: "bench bench side"; }
+@media (max-width: 1180px) { body.lab-esp32 .layout { grid-template-areas: "bench bench" "side side"; } }
+@media (max-width: 760px)  { body.lab-esp32 .layout { grid-template-areas: "bench" "side"; } }
+body.lab-esp32 .side { grid-template-columns: minmax(0, 1fr); }
+
+/* serial terminal (ESP32 lab) */
+.serial .card-head #uart-clear { margin-left: auto; }
+.uart-out {
+  height: var(--uart-height); margin: 0 0 8px; padding: 8px 10px; overflow: auto;
+  background: var(--uart-bg); color: var(--uart-fg); border: 1px solid var(--line); border-radius: 8px;
+  font: var(--fs-small)/1.45 var(--font-mono); white-space: pre-wrap; overflow-wrap: anywhere;
 }
+.uart-out .sent { color: var(--uart-sent); }
+.uart-form        { display: flex; gap: 6px; }
+.uart-form input  { flex: 1; min-width: 0; }
+.esp-note         { margin: 8px 0 0; padding: 8px 10px; border-radius: 8px; border: 1px solid var(--line);
+                    background: var(--uart-note-bg); font-size: var(--fs-small); }

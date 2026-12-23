@@ -6,3 +6,5 @@ examples/build/selftest_host
 !examples/build/
 server/circuit.json
 server/circuit.json.tmp
+third_party/
+server/circuit-esp32.json

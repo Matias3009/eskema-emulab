@@ -82,11 +82,46 @@
     script: { name: 'Script part (mmcode)', prefix: 'X', terms: [], box: [-70, -40, 140, 80], fixedRot: true },
   };
 
+  // ESP32-WROOM-32 (datasheet v3.8, figure 1 and table 2): pins 1-14 down the
+  // left, 15-24 along the bottom, 25-38 up the right. Device pin = GPIO number,
+  // EN = 40. Flash pins (GPIO6-11) and NC are drawn but can't be wired.
+  const ESP32_PINS = [
+    [1, 'GND', 'gnd'], [2, '3V3', '3v3'], [3, 'EN', 40], [4, 'SENSOR_VP', 36], [5, 'SENSOR_VN', 39],
+    [6, 'IO34', 34], [7, 'IO35', 35], [8, 'IO32', 32], [9, 'IO33', 33], [10, 'IO25', 25], [11, 'IO26', 26],
+    [12, 'IO27', 27], [13, 'IO14', 14], [14, 'IO12', 12],
+    [15, 'GND', 'gnd'], [16, 'IO13', 13], [17, 'SD2', 'flash'], [18, 'SD3', 'flash'], [19, 'CMD', 'flash'],
+    [20, 'CLK', 'flash'], [21, 'SD0', 'flash'], [22, 'SD1', 'flash'], [23, 'IO15', 15], [24, 'IO2', 2],
+    [25, 'IO0', 0], [26, 'IO4', 4], [27, 'IO16', 16], [28, 'IO17', 17], [29, 'IO5', 5], [30, 'IO18', 18],
+    [31, 'IO19', 19], [32, 'NC', 'nc'], [33, 'IO21', 21], [34, 'RXD0', 3], [35, 'TXD0', 1], [36, 'IO22', 22],
+    [37, 'IO23', 23], [38, 'GND', 'gnd'],
+  ];
+  const ESP32_INPUT_ONLY = new Set([34, 35, 36, 37, 38, 39]);
+  const ESP32_OUTPUTS = [0, 1, 2, 3, 4, 5, 12, 13, 14, 15, 16, 17, 18, 19, 21, 22, 23, 25, 26, 27, 32, 33];
+  function esp32Geo() {
+    const terms = [], devPins = [], rails = [], deco = [];
+    for (const [no, label, g] of ESP32_PINS) {
+      let x, y, side;
+      if (no <= 14) { side = 'L'; x = -130; y = -130 + (no - 1) * 20; }
+      else if (no <= 24) { side = 'B'; x = -90 + (no - 15) * 20; y = 210; }
+      else { side = 'R'; x = 130; y = 130 - (no - 25) * 20; }
+      const name = g === 'gnd' ? `GND${no}` : label;
+      deco.push({ no, label, g, side, x, y });
+      if (g === 'nc' || g === 'flash') continue;
+      terms.push({ n: name, x, y });
+      if (g === 'gnd') rails.push({ term: name, v: 0 });
+      else if (g === '3v3') rails.push({ term: name, v: 3.3 });
+      else devPins.push({ term: name, idx: g });
+    }
+    return { terms, devPins, rails, deco, n: 41, box: [-130, -216, 260, 446], body: [-210, 190] };
+  }
+  DEFS.esp32 = { name: 'ESP32-WROOM-32', prefix: 'U', fixedRot: true, big: true, ...esp32Geo() };
+  DEFS.mcu.big = true;
+
   // Geometry of a part. Script parts have 1..16 pins: P0.. down the left
   // side, the rest down the right side, 20 apart, under a header.
   function geo(p) {
     const d = DEFS[p.type];
-    if (p.type !== 'script') return d;
+    if (p.type !== 'script') return d;      // fixed geometry (the ESP32's is computed once above)
     const n = clamp(Math.round(p.pins) || 4, 1, 16);
     const left = Math.ceil(n / 2), rows = left;
     const top = -(rows - 1) * 10;                       // first pin row (on the 10 grid)
@@ -96,7 +131,31 @@
       terms.push({ n: 'P' + i, x: L ? -70 : 70, y: top + r * 20 });
     }
     const y0 = top - 36, y1 = top + (rows - 1) * 20 + 16;
-    return { ...d, terms, box: [-70, y0, 140, y1 - y0], body: [y0, y1], n };
+    const devPins = terms.map((t, i) => ({ term: t.n, idx: i }));
+    return { ...d, terms, devPins, rails: [], box: [-70, y0, 140, y1 - y0], body: [y0, y1], n };
+  }
+
+  // Starting program of an ESP32 board: GPIOs as named addresses + a loop.
+  function esp32Template(id = 'U2') {
+    const L = [];
+    L.push(`# ${id}: ESP32-WROOM-32. This mmcode program stands in for its firmware (3.3 V logic).`);
+    L.push('# Outputs: write 1 = high, 0 = low, -1 = release (input). Cell = GPIO number.');
+    for (const g of ESP32_OUTPUTS) L.push(`res IO${g} ${g}`);
+    L.push('# GPIO34-39 are input-only (SENSOR_VP = 36, SENSOR_VN = 39). EN low holds the board in reset.');
+    L.push('# Inputs: level of GPIO n at cell 100 + n, millivolts at 200 + n. analog_read N -> 0..4095 (ADC pins).');
+    L.push('res IN_IO0 100        # IO0: the BOOT button on most dev boards');
+    L.push('res IN_IO34 134');
+    L.push('res MV_IO34 234');
+    L.push('');
+    L.push('tag loop');
+    L.push('  mov [IO2] $1         # IO2: the LED on most dev boards');
+    L.push('  mov [arg0] $500');
+    L.push('  cll wait_ms');
+    L.push('  mov [IO2] $0');
+    L.push('  mov [arg0] $500');
+    L.push('  cll wait_ms');
+    L.push('  jmp loop');
+    return L.join('\n') + '\n';
   }
 
   // Starting program of a script part: pin cells as named addresses + a loop.
@@ -126,7 +185,41 @@
   }
   const LED_COLORS = ['#ff3b30', '#34c759', '#ffcc00', '#0a84ff', '#ff9500', '#f2f2f7', '#bf5af2'];
 
+  // One microcontroller per lab: the ATtiny85 lab (C++ emulator, script parts)
+  // or the ESP32 lab (real firmware in QEMU). Set with Schematic.setLab().
+  let LAB = 'attiny85';
+  const LAB_CHIP = { attiny85: 'mcu', esp32: 'esp32' };
+  const LAB_PARTS = { attiny85: (t) => t !== 'esp32', esp32: (t) => t !== 'mcu' && t !== 'script' };
+
+  function defaultEsp32Circuit() {
+    return {
+      version: 1,
+      parts: [
+        { id: 'U1', type: 'esp32', x: 0, y: 0, rot: 0 },
+        { id: 'R2', type: 'res', x: 200, y: 50, rot: 0, value: '220Ω' },       // IO5: LED follows the button
+        { id: 'D2', type: 'led', x: 290, y: 50, rot: 0, color: '#34c759' },
+        { id: 'G2', type: 'gnd', x: 350, y: 95, rot: 0 },
+        { id: 'SW1', type: 'button', x: 220, y: 110, rot: 0 },                 // IO4: button to GND
+        { id: 'G3', type: 'gnd', x: 290, y: 155, rot: 0 },
+        { id: 'R1', type: 'res', x: 170, y: 260, rot: 0, value: '220Ω' },      // IO2: the blinking LED
+        { id: 'D1', type: 'led', x: 260, y: 260, rot: 0, color: '#0a84ff' },
+        { id: 'G1', type: 'gnd', x: 320, y: 305, rot: 0 },
+      ],
+      wires: [
+        { id: 'w1', a: { part: 'U1', term: 'IO2' }, b: { part: 'R1', term: '1' } },
+        { id: 'w2', a: { part: 'R1', term: '2' }, b: { part: 'D1', term: 'A' } },
+        { id: 'w3', a: { part: 'D1', term: 'K' }, b: { part: 'G1', term: 'GND' } },
+        { id: 'w4', a: { part: 'U1', term: 'IO5' }, b: { part: 'R2', term: '1' } },
+        { id: 'w5', a: { part: 'R2', term: '2' }, b: { part: 'D2', term: 'A' } },
+        { id: 'w6', a: { part: 'D2', term: 'K' }, b: { part: 'G2', term: 'GND' } },
+        { id: 'w7', a: { part: 'U1', term: 'IO4' }, b: { part: 'SW1', term: '1' } },
+        { id: 'w8', a: { part: 'SW1', term: '2' }, b: { part: 'G3', term: 'GND' } },
+      ],
+    };
+  }
+
   function defaultCircuit() {
+    if (LAB === 'esp32') return defaultEsp32Circuit();
     return {
       version: 1,
       parts: [
@@ -173,8 +266,10 @@
     load(circuit) {
       const ok = circuit && Array.isArray(circuit.parts) && Array.isArray(circuit.wires);
       this.c = ok ? structuredClone(circuit) : defaultCircuit();
-      if (!this.c.parts.some((p) => p.type === 'mcu')) this.c.parts.unshift({ id: 'U1', type: 'mcu', x: 0, y: 0, rot: 0 });
-      this.c.parts = this.c.parts.filter((p) => DEFS[p.type]);
+      const before = this.c.parts.length;
+      this.c.parts = this.c.parts.filter((p) => DEFS[p.type] && LAB_PARTS[LAB](p.type));
+      if (this.c.parts.length < before)
+        this.hooks.onNotice?.(`Parts that belong to the other lab were left out (one microcontroller per lab)`);
       const ids = new Set(this.c.parts.map((p) => p.id));
       this.c.wires = this.c.wires.filter((w) => ids.has(w.a?.part) && ids.has(w.b?.part));
       this.sel = null;
@@ -216,7 +311,7 @@
       return this._toWorld(cx - r.left, cy - r.top);
     }
     beginPlace(type, cx, cy) {
-      if (this.placing || !DEFS[type] || type === 'mcu') return;
+      if (this.placing || !DEFS[type] || !this._canAdd(type)) return;
       const [wx, wy] = this.clientToWorld(cx, cy);
       const p = this._newPart(type, snap(wx), snap(wy));
       p._placing = true;
@@ -248,6 +343,19 @@
       this.render();
     }
 
+    _canAdd(type) {
+      if (!LAB_PARTS[LAB](type)) {
+        this.hooks.onNotice?.(LAB === 'esp32' ? 'The ESP32 lab runs one ESP32: switch to the ATtiny85 lab for that chip and script parts'
+          : 'The ATtiny85 lab runs one ATtiny85: switch to the ESP32 lab to run ESP32 firmware');
+        return false;
+      }
+      if (type === LAB_CHIP[LAB] && this.c.parts.some((p) => p.type === type)) {
+        this.hooks.onNotice?.(`There is already ${type === 'mcu' ? 'an ATtiny85' : 'an ESP32'} (one microcontroller per lab)`);
+        return false;
+      }
+      return true;
+    }
+
     _newPart(type, x, y) {
       const d = DEFS[type];
       const p = { id: this._nextId(d.prefix), type, x, y, rot: 0 };
@@ -256,6 +364,7 @@
       if (type === 'pot') p.pos = 0.5;
       if (type === 'switch') p.on = false;
       if (type === 'script') { p.pins = 4; p.name = 'script'; p.code = scriptTemplate(4, p.id); }
+      if (type === 'esp32') p.code = esp32Template(p.id);
       return p;
     }
 
@@ -275,7 +384,7 @@
 
     add(type) {
       const d = DEFS[type];
-      if (!d || type === 'mcu') return;
+      if (!d || !this._canAdd(type)) return;
       const r = this.svg.getBoundingClientRect();
       // place at the view centre, nudged so stacked additions don't overlap
       const [cx, cy] = this._toWorld(r.width / 2, r.height / 2);
@@ -305,7 +414,7 @@
       if (this.sel.kind === 'wire') this.c.wires = this.c.wires.filter((w) => w.id !== this.sel.id);
       else {
         const p = this.part(this.sel.id);
-        if (!p || p.type === 'mcu') return;      // the chip stays
+        if (!p) return;
         this.c.parts = this.c.parts.filter((q) => q.id !== p.id);
         this.c.wires = this.c.wires.filter((w) => w.a.part !== p.id && w.b.part !== p.id);
         this.pressed.delete(p.id);
@@ -326,8 +435,7 @@
     }
 
     clear() {
-      const mcu = this.c.parts.find((p) => p.type === 'mcu');
-      this.c.parts = [mcu];
+      this.c.parts = this.c.parts.filter((p) => p.type === LAB_CHIP[LAB]);
       this.c.wires = [];
       this.select(null);
       this.render();
@@ -463,11 +571,12 @@
       return this.c.parts.map((p) => {
         const [bx, by, bw, bh] = geo(p).box;
         const q = [[bx, by], [bx + bw, by + bh]].map(([x, y]) => rot(x, y, p.rot || 0));
-        const shrink = p.type === 'mcu' ? 0 : 4;   // terminals sit on the box edge
+        const big = !!DEFS[p.type].big;
+        const shrink = big ? 0 : 4;                // terminals sit on the box edge
         return {
           x0: p.x + Math.min(q[0][0], q[1][0]) + shrink, x1: p.x + Math.max(q[0][0], q[1][0]) - shrink,
           y0: p.y + Math.min(q[0][1], q[1][1]) + shrink, y1: p.y + Math.max(q[0][1], q[1][1]) - shrink,
-          w: p.type === 'mcu' ? 5000 : 400, big: p.type === 'mcu',
+          w: big ? 5000 : 400, big,
         };
       }).concat(this._labelBoxes());
     }
@@ -478,7 +587,7 @@
       for (const p of this.c.parts) {
         if (p.type === 'mcu' || p.type === 'gnd' || p.type === 'vcc') continue;
         const by = geo(p).box[1];
-        if (p.type === 'script') continue;                // label sits inside its own box
+        if (p.type === 'script' || p.type === 'esp32') continue;   // label sits inside its own box
         const text = p.type === 'res' ? `${p.id} ${p.value || '220Ω'}` : p.type === 'pot' ? `${p.id} 100% · 5.00 V` : p.id;
         const tw = text.length * 6.2, lines = (p.type === 'pot' || p.type === 'switch') ? 2 : 1;
         if ((p.rot || 0) % 180 !== 0) out.push({ x0: p.x + 24, x1: p.x + 24 + tw, y0: p.y - 14, y1: p.y - 2 + (lines - 1) * 12, w: 60 });
@@ -708,6 +817,37 @@
           }
           break;
         }
+        case 'esp32': {
+          const [y0, y1] = d.body;
+          S('rect', { x: -110, y: y0, width: 220, height: y1 - y0, rx: 4, class: 'ink body' }, g);
+          S('rect', { x: -110, y: y0, width: 220, height: 56, class: 'ink antenna' }, g);
+          ink('path', { d: 'M-80 -170 V-196 H-60 V-176 H-40 V-196 H-20 V-176 H0 V-196 H20 V-176 H40 V-196 H60 V-176 H80 V-196', class: 'ink thin' });
+          S('text', { x: 0, y: y0 + 68, class: 'pinnum', 'text-anchor': 'middle', text: 'antenna keep-out' }, g);
+          dyn.title = S('text', { x: 0, y: -6, class: 'scrname', 'text-anchor': 'middle', text: 'ESP32-WROOM-32' }, g);
+          dyn.status = S('text', { x: 0, y: 7, class: 'scrstatus', 'text-anchor': 'middle', text: '…' }, g);
+          S('text', { x: 0, y: 19, class: 'pinnum', 'text-anchor': 'middle', text: LAB === 'esp32' ? '3.3 V · firmware (QEMU)' : '3.3 V · mmcode' }, g);
+          S('text', { x: 0, y: y0 - 6, class: 'lbl', 'text-anchor': 'middle', text: p.id }, label);
+          dyn.pins = [];
+          for (const q of d.deco) {
+            const off = q.g === 'nc' || q.g === 'flash';
+            const x2 = q.side === 'L' ? -110 : q.side === 'R' ? 110 : q.x;
+            const y2 = q.side === 'B' ? y1 : q.y;
+            const stub = S('line', { x1: q.x, y1: q.y, x2, y2, class: 'stub' + (off ? ' off' : '') }, g);
+            if (q.g === 'gnd') stub.style.stroke = this.col.low;
+            else if (q.g === '3v3') stub.style.stroke = this.col.high;
+            else if (typeof q.g === 'number') dyn.pins[q.g] = stub;
+            const cls = 'pinname' + (off ? ' off' : ESP32_INPUT_ONLY.has(q.g) ? ' inonly' : '');
+            if (q.side === 'B') {
+              S('text', { x: q.x + 3.5, y: y1 - 6, class: cls, transform: `rotate(-90 ${q.x + 3.5} ${y1 - 6})`, 'text-anchor': 'start', text: q.label }, g);
+              S('text', { x: q.x, y: q.y + 14, class: 'pinnum', 'text-anchor': 'middle', text: q.no }, g);
+            } else {
+              const left = q.side === 'L';
+              S('text', { x: left ? -104 : 104, y: q.y + 3.5, class: cls, 'text-anchor': left ? 'start' : 'end', text: q.label }, g);
+              S('text', { x: left ? -114 : 114, y: q.y - 4, class: 'pinnum', 'text-anchor': left ? 'end' : 'start', text: q.no }, g);
+            }
+          }
+          break;
+        }
         case 'vcc':
           ink('path', { d: 'M0 20 V2 M-12 2 H12' });
           S('text', { x: 0, y: -6, class: 'lbl power', 'text-anchor': 'middle', text: 'VCC' }, g);
@@ -787,13 +927,16 @@
         if (p.type === 'gnd') srcs.push({ net: net(p.id, 'GND'), v: 0, hi: 0, lo: 1, kind: 'rail' });
       }
       const devById = new Map((sim?.devices ?? []).map((d) => [d.id, d]));
-      const scripts = this.c.parts.filter((p) => p.type === 'script');
+      const scripts = this.c.parts.filter((p) => geo(p).devPins);      // script parts and boards
       for (const p of scripts) {
+        const gd = geo(p);
+        for (const r of gd.rails) srcs.push({ net: net(p.id, r.term), v: r.v, hi: r.v > 0 ? 1 : 0, lo: r.v > 0 ? 0 : 1, kind: 'rail' });
         const dv = devById.get(p.id);
         if (!dv) continue;
-        dv.pins.forEach((dp, i) => {
-          if (dp.out >= 0 && i < geo(p).n) srcs.push({ net: net(p.id, 'P' + i), v: dp.out ? vcc : 0, hi: dp.hi, lo: dp.lo, kind: 'dev' });
-        });
+        for (const { term, idx } of gd.devPins) {
+          const dp = dv.pins[idx];                // null = idle pin
+          if (dp && dp.out >= 0) srcs.push({ net: net(p.id, term), v: dp.out ? (dv.vcc ?? vcc) : 0, hi: dp.hi, lo: dp.lo, kind: 'dev' });
+        }
       }
       if (mcu) {
         srcs.push({ net: net(mcu.id, 'VCC'), v: vcc, hi: 1, lo: 0, kind: 'rail' });
@@ -871,9 +1014,10 @@
       const addMember = (g, m) => { if (!members.has(g)) members.set(g, []); members.get(g).push(m); };
       if (mcu) for (let n = 0; n < 6; n++) addMember(gfind(net(mcu.id, 'PB' + n)), { mcu: n });
       for (const p of scripts) {
-        devLinks[p.id] = new Array(geo(p).n).fill(0);
-        devDrives[p.id] = new Array(geo(p).n).fill(null);
-        for (let i = 0; i < geo(p).n; i++) addMember(gfind(net(p.id, 'P' + i)), { dev: p.id, i });
+        const gd = geo(p);
+        devLinks[p.id] = new Array(gd.n).fill(0);
+        devDrives[p.id] = new Array(gd.n).fill(null);
+        for (const { term, idx } of gd.devPins) addMember(gfind(net(p.id, term)), { dev: p.id, i: idx });
       }
       let gid = 1;
       for (const list of members.values()) {
@@ -891,10 +1035,22 @@
         return { drive: s.v >= vcc / 2 ? 'high' : 'low', volts: s.v };
       };
       if (mcu) for (let n = 0; n < 6; n++) drives[n] = driveOf(net(mcu.id, 'PB' + n));
-      for (const p of scripts) for (let i = 0; i < geo(p).n; i++) devDrives[p.id][i] = driveOf(net(p.id, 'P' + i));
+      for (const p of scripts) for (const { term, idx } of geo(p).devPins) devDrives[p.id][idx] = driveOf(net(p.id, term));
 
       // LEDs
       const leds = {}, warnings = [];
+      // 3.3 V boards: more than VDD + 0.3 V on a pin damages them (ESP32 datasheet, table 13)
+      const overSeen = new Set();
+      for (const p of scripts) {
+        if (p.type !== 'esp32') continue;
+        for (const term of [...geo(p).devPins.map((d) => d.term), '3V3']) {
+          const ni = net(p.id, term), st = states[ni];
+          if (st.lvl && !st.short && st.v > 3.6 && !overSeen.has(ni)) {
+            overSeen.add(ni);
+            warnings.push(`${p.id}.${term}: ${st.v.toFixed(1)} V on a 3.3 V ESP32 pin (max 3.6 V) — use a level shifter or divider`);
+          }
+        }
+      }
       for (const p of this.c.parts) {
         if (p.type !== 'led') continue;
         const a = states[net(p.id, 'A')], k = states[net(p.id, 'K')];
@@ -957,17 +1113,20 @@
       const devs = new Map((sim?.devices ?? []).map((d) => [d.id, d]));
       const { high, low } = this.col;
       for (const p of this.c.parts) {
-        if (p.type !== 'script') continue;
+        const gd = geo(p);
+        if (!gd.devPins) continue;
         const e = this.els.get(p.id);
         if (!e) continue;
         const dv = devs.get(p.id);
         const err = errors?.[p.id];
-        const st = err ? 'compile error' : !dv ? 'starting…' : dv.status === 'error' ? 'runtime error' : dv.status;
+        const st = err ? 'compile error' : !dv ? 'starting…' : dv.status === 'error' ? 'runtime error'
+          : dv.status === 'reset' ? 'reset (EN low)' : dv.status;
         if (e.dyn.status.textContent !== st) {
           e.dyn.status.textContent = st;
           e.dyn.status.classList.toggle('bad', !!err || dv?.status === 'error');
         }
         e.dyn.pins.forEach((stub, i) => {
+          if (!stub) return;
           const dp = dv?.pins[i];
           let col = '';
           if (dp && dp.out >= 0) col = dp.hi > 0.01 && dp.hi < 0.99 ? mix(low, high, Math.round(dp.hi * 20) / 20) : (dp.out ? high : low);
@@ -1200,6 +1359,12 @@
 
   Schematic.DEFS = DEFS;
   Schematic.scriptTemplate = scriptTemplate;
+  Schematic.setLab = (board) => {
+    LAB = LAB_PARTS[board] ? board : 'attiny85';
+    DEFS.vcc.name = LAB === 'esp32' ? 'VCC (3.3 V)' : 'VCC (+5 V)';
+  };
+  Schematic.lab = () => LAB;
+  Schematic.templateFor = (p) => (p.type === 'esp32' ? esp32Template(p.id) : scriptTemplate(p.pins, p.id));
   Schematic.LED_COLORS = LED_COLORS;
   window.Schematic = Schematic;
 })();

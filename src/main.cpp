@@ -132,6 +132,7 @@ void print_state(const ATtiny85& dev)
 //   disasm WORDADDR COUNT | break WORDADDR on|off | clearbreaks | quit
 //   dev_set ID NPINS (+ '|'-prefixed source lines + ".end") | dev_del ID
 //   dev_reset ID | dev_links ID G0.. | dev_pin ID PIN high|low|float|VOLTS
+//   trace on|off  (pin edges with exact times, returned in "trace" by the next state)
 
 std::string esc(const std::string& s)
 {
@@ -152,11 +153,33 @@ int serve(ATtiny85& dev)
   // Script parts (mmcode devices) live here, next to the chip: they run on its
   // clock and their pins are resolved against the chip pins cycle by cycle.
   t85::DeviceManager devices(dev);
-  dev.on_pin_change = [&](int pin, bool, uint64_t) { devices.chip_pin_changed(pin); };
+  // Logic analyzer: while tracing, every pin edge is recorded with its exact
+  // simulated time and handed out with the next state (then cleared).
+  bool trace_on = false;
+  std::vector<uint64_t> trace;                      // t_ns, pin, level, t_ns, pin, level, ...
+  uint64_t trace_lost = 0;
+  constexpr size_t kTraceMax = 3 * 200000;          // per state call
+  dev.on_pin_change = [&](int pin, bool lv, uint64_t ps) {
+    devices.chip_pin_changed(pin);
+    if (!trace_on) return;
+    if (trace.size() >= kTraceMax) { ++trace_lost; return; }
+    trace.push_back(ps / 1000);
+    trace.push_back(static_cast<uint64_t>(pin));
+    trace.push_back(lv ? 1 : 0);
+  };
   auto state = [&]() {
     std::string s = dev.state_json();
     s.pop_back();                                   // the closing '}'
-    return s + ",\"devices\":" + devices.json() + "}";
+    s += ",\"devices\":" + devices.json();
+    if (trace_on)
+      {
+        s += ",\"trace_lost\":" + std::to_string(trace_lost) + ",\"trace\":[";
+        for (size_t i = 0; i < trace.size(); i++) { if (i) s += ','; s += std::to_string(trace[i]); }
+        s += ']';
+        trace.clear();
+        trace_lost = 0;
+      }
+    return s + "}";
   };
   auto ok = []() { std::cout << "{\"ok\":true}\n" << std::flush; };
   while (std::getline(std::cin, line))
@@ -218,19 +241,50 @@ int serve(ATtiny85& dev)
           if (n < 0 || n >= t85::NPINS || !apply_drive(dev, n, st)) { err("usage: pin 0..5 high|low|float|VOLTS"); continue; }
           std::cout << "{\"ok\":true}\n" << std::flush;
         }
+      else if (cmd == "trace")
+        {
+          std::string on;
+          ss >> on;
+          trace_on = on == "on";
+          trace.clear();
+          trace_lost = 0;
+          std::cout << "{\"ok\":true,\"time_ns\":" << dev.time_ps / 1000 << "}\n" << std::flush;
+        }
       else if (cmd == "dev_set")
         {
           // dev_set ID NPINS, then the source: every line prefixed with '|', ending with ".end"
-          std::string id, src, ln;
+          // options: in=N mv=N vcc=V reset=PIN noout=a,b,.. adc=a,b,..
+          std::string id, src, ln, kv;
           int n = 0;
           ss >> id >> n;
+          t85::DeviceOptions opt;
+          auto mask = [](const std::string& list) {
+            uint64_t m = 0;
+            std::stringstream ls(list);
+            std::string item;
+            while (std::getline(ls, item, ','))
+              if (!item.empty()) { const int b = std::atoi(item.c_str()); if (b >= 0 && b < 64) m |= 1ULL << b; }
+            return m;
+          };
+          while (ss >> kv)
+            {
+              const size_t eq = kv.find('=');
+              if (eq == std::string::npos) continue;
+              const std::string k = kv.substr(0, eq), v = kv.substr(eq + 1);
+              if (k == "in") opt.in_base = std::atoi(v.c_str());
+              else if (k == "mv") opt.mv_base = std::atoi(v.c_str());
+              else if (k == "vcc") opt.vcc = std::strtod(v.c_str(), nullptr);
+              else if (k == "reset") opt.reset_pin = std::atoi(v.c_str());
+              else if (k == "noout") opt.no_out = mask(v);
+              else if (k == "adc") opt.adc = mask(v);
+            }
           while (std::getline(std::cin, ln) && ln != ".end")
             {
               if (!ln.empty() && ln.back() == '\r') ln.pop_back();
               src += (ln.empty() ? ln : ln.substr(1)) + "\n";
             }
           std::string e;
-          if (id.empty() || !devices.set(id, n, src, e)) err(e.empty() ? "usage: dev_set ID NPINS" : e);
+          if (id.empty() || !devices.set(id, n, src, e, opt)) err(e.empty() ? "usage: dev_set ID NPINS [in= mv= vcc= reset= noout= adc=]" : e);
           else ok();
         }
       else if (cmd == "dev_del" || cmd == "dev_reset")

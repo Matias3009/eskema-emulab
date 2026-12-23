@@ -76,6 +76,10 @@ std::string json_escape(const std::string& s)
 struct DeviceManager::Device {
   std::string id;
   int n = 0;
+  DeviceOptions opt;
+  double vcc = 5.0;
+  bool in_reset = false;
+  uint64_t warned = 0;                          // input-only pins already warned about
   std::unique_ptr<dev_vm> vm;
   DeviceManager* mgr = nullptr;
   std::array<int8_t, DEV_MAX_PINS>   out{};      // -1 released, 0, 1
@@ -131,6 +135,14 @@ void con_append(DeviceManager::Device& d, const std::string& s)
 }
 void fn_print(dev_vm& m) { con_append(DEV(m), std::to_string(m.arg(0)) + "\n"); }
 void fn_putc(dev_vm& m) { con_append(DEV(m), std::string(1, static_cast<char>(m.arg(0)))); }
+void fn_analog_read(dev_vm& m)              // 12-bit ADC: 0..4095 over 0..vcc
+{
+  auto& d = DEV(m);
+  const std::int32_t pin = m.arg(0);
+  if (pin < 0 || pin >= d.n || !((d.opt.adc >> pin) & 1)) { m.arg(0) = -1; return; }
+  const double mv = d.vm->memory[d.opt.mv_base + pin];
+  m.arg(0) = static_cast<std::int32_t>(std::clamp(mv / (d.vcc * 1000.0) * 4095.0 + 0.5, 0.0, 4095.0));
+}
 void fn_rand(dev_vm& m)
 {
   auto& d = DEV(m);
@@ -162,9 +174,12 @@ DeviceManager::Device* DeviceManager::find(const std::string& id) const
   return nullptr;
 }
 
-bool DeviceManager::set(const std::string& id, int npins, const std::string& source, std::string& err)
+bool DeviceManager::set(const std::string& id, int npins, const std::string& source, std::string& err,
+                        const DeviceOptions& opt)
 {
-  if (npins < 1 || npins > DEV_MAX_PINS) { err = "pins must be 1..16"; return false; }
+  if (npins < 1 || npins > DEV_MAX_PINS) { err = "pins must be 1..64"; return false; }
+  if (opt.in_base < npins || opt.mv_base < opt.in_base + npins || opt.mv_base + npins > 1016)
+    { err = "bad memory map (in/mv bases)"; return false; }
   auto vm = std::make_unique<dev_vm>();
   vm->register_fun("wait_us", fn_wait_us);
   vm->register_fun("wait_ms", fn_wait_ms);
@@ -174,6 +189,7 @@ bool DeviceManager::set(const std::string& id, int npins, const std::string& sou
   vm->register_fun("print", fn_print);
   vm->register_fun("putc", fn_putc);
   vm->register_fun("rand", fn_rand);
+  vm->register_fun("analog_read", fn_analog_read);
   bool ok = false;
   std::string log = capture_stderr([&] { ok = vm->compile(source); });
   if (!ok)
@@ -197,6 +213,8 @@ bool DeviceManager::set(const std::string& id, int npins, const std::string& sou
   d->vm = std::move(vm);
   d->vm->user = d;
   d->n = npins;
+  d->opt = opt;
+  d->vcc = opt.vcc > 0 ? opt.vcc : chip_.vcc();
   for (int i = npins; i < DEV_MAX_PINS; i++) d->group[i] = 0;
   restart(id);
   return true;
@@ -208,7 +226,7 @@ bool DeviceManager::restart(const std::string& id)
   if (!d || !d->vm) return false;
   account(*d);
   d->vm->memory.fill(0);
-  for (int i = 0; i < DEV_MAX_PINS; i++) d->vm->memory[DEV_OUT + i] = -1;   // pins start released
+  for (int i = 0; i < d->n; i++) d->vm->memory[DEV_OUT + i] = -1;          // pins start released
   d->vm->reset();
   d->out.fill(-1);
   d->waiting_change = false;
@@ -217,6 +235,8 @@ bool DeviceManager::restart(const std::string& id)
   d->error.clear();
   d->console.clear();
   d->runs = 0;
+  d->in_reset = false;
+  d->warned = 0;
   update_chip();
   schedule();
   return true;
@@ -246,8 +266,8 @@ bool DeviceManager::set_drive(const std::string& id, int pin, Drive dr, double v
   Device* d = find(id);
   if (!d || pin < 0 || pin >= d->n) return false;
   d->drive[pin] = dr;
-  d->volts[pin] = dr == Drive::Analog ? volts : dr == Drive::High ? chip_.vcc() : 0.0;
-  if (d->waiting_change) { d->wake_ps = chip_.time_ps; schedule(); }
+  d->volts[pin] = dr == Drive::Analog ? volts : dr == Drive::High ? d->vcc : 0.0;
+  if (d->waiting_change || d->in_reset || pin == d->opt.reset_pin) { d->wake_ps = chip_.time_ps; schedule(); }
   return true;
 }
 
@@ -255,18 +275,18 @@ bool DeviceManager::set_drive(const std::string& id, int pin, Drive dr, double v
 // output or another device output on the same net, then the circuit drive.
 int DeviceManager::input_level(const Device& d, int pin, int* mv) const
 {
-  const double vcc = chip_.vcc();
+  const double vcc = d.vcc;
   auto ret = [&](int lvl, double v) { if (mv) *mv = static_cast<int>(v * 1000.0 + 0.5); return lvl; };
   if (d.out[pin] >= 0) return ret(d.out[pin], d.out[pin] ? vcc : 0.0);
   const uint8_t g = d.group[pin];
   if (g)
     {
-      for (int j = 0; j < NPINS; j++)
-        if (chip_.link(j) == g && chip_.is_output(j)) return ret(chip_.level(j), chip_.level(j) ? vcc : 0.0);
-      for (const auto& e : devs_)
+      for (int j = 0; j < NPINS; j++)                  // a chip output: the chip's supply (5 V)
+        if (chip_.link(j) == g && chip_.is_output(j)) return ret(chip_.level(j), chip_.level(j) ? chip_.vcc() : 0.0);
+      for (const auto& e : devs_)                      // another device: its own supply
         for (int k = 0; k < e->n; k++)
           if ((e.get() != &d || k != pin) && e->group[k] == g && e->out[k] >= 0)
-            return ret(e->out[k], e->out[k] ? vcc : 0.0);
+            return ret(e->out[k], e->out[k] ? e->vcc : 0.0);
     }
   switch (d.drive[pin])
     {
@@ -282,8 +302,8 @@ void DeviceManager::refresh_inputs(Device& d)
   for (int i = 0; i < d.n; i++)
     {
       int mv = 0;
-      d.vm->memory[DEV_IN + i] = input_level(d, i, &mv);
-      d.vm->memory[DEV_MV + i] = mv;
+      d.vm->memory[d.opt.in_base + i] = input_level(d, i, &mv);
+      d.vm->memory[d.opt.mv_base + i] = mv;
     }
 }
 
@@ -306,7 +326,16 @@ bool DeviceManager::apply_outputs(Device& d)
   for (int i = 0; i < d.n; i++)
     {
       const std::int32_t v = d.vm->memory[DEV_OUT + i];
-      const int8_t o = v > 0 ? 1 : v == 0 ? 0 : -1;
+      int8_t o = v > 0 ? 1 : v == 0 ? 0 : -1;
+      if (o >= 0 && ((d.opt.no_out >> i) & 1))      // input-only pin: the write has no effect
+        {
+          if (!((d.warned >> i) & 1))
+            {
+              con_append(d, "warning: pin " + std::to_string(i) + " is input-only\n");
+              d.warned |= 1ULL << i;
+            }
+          o = -1;
+        }
       if (o != d.out[i])
         {
           if (!changed) account(d);
@@ -374,6 +403,29 @@ void DeviceManager::service()
     {
       Device& d = *dp;
       if (!d.vm || d.wake_ps > now) continue;
+      if (d.opt.reset_pin >= 0)
+        {
+          const bool held = reset_held(d);
+          if (held)
+            {
+              if (!d.in_reset)                       // EN went low: release every pin, stop
+                {
+                  account(d);
+                  d.out.fill(-1);
+                  d.in_reset = true;
+                  d.status = "reset";
+                  any = true;
+                }
+              d.wake_ps = UINT64_MAX;               // woken again when EN changes
+              continue;
+            }
+          if (d.in_reset)                            // EN released: boot again from the top
+            {
+              in_service_ = false;
+              restart(d.id);
+              in_service_ = true;
+            }
+        }
       if (d.waiting_change && now < d.timeout_ps)
         {
           bool changed = false;
@@ -385,15 +437,52 @@ void DeviceManager::service()
       run_device(d);
       any |= before != d.out;
     }
-  if (any) update_chip();
+  if (any)
+    {
+      update_chip();
+      for (const auto& dp : devs_)                  // outputs may drive another device's reset pin
+        for (int i = 0; i < dp->n; i++)
+          if (dp->group[i]) wake_on_group(dp->group[i]);
+    }
   in_service_ = false;
   schedule();
+}
+
+// The reset pin is held low by the circuit (floating counts as released:
+// boards pull their enable pin up).
+bool DeviceManager::reset_held(const Device& d) const
+{
+  const int r = d.opt.reset_pin;
+  if (r < 0 || r >= d.n) return false;
+  const uint8_t g = d.group[r];
+  if (g)
+    {
+      for (int j = 0; j < NPINS; j++)
+        if (chip_.link(j) == g && chip_.is_output(j)) return !chip_.level(j);
+      for (const auto& e : devs_)
+        for (int k = 0; k < e->n; k++)
+          if ((e.get() != &d || k != r) && e->group[k] == g && e->out[k] >= 0) return e->out[k] == 0;
+    }
+  switch (d.drive[r])
+    {
+    case Drive::Low:    return true;
+    case Drive::Analog: return d.volts[r] < 0.25 * d.vcc;
+    default:            return false;
+    }
+}
+
+void DeviceManager::wake_on_group(uint8_t g)
+{
+  for (auto& d : devs_)
+    if (d->opt.reset_pin >= 0 && d->opt.reset_pin < d->n && d->group[d->opt.reset_pin] == g)
+      d->wake_ps = std::min(d->wake_ps, chip_.time_ps + kMinWaitPs);
 }
 
 void DeviceManager::chip_pin_changed(int pin)
 {
   const uint8_t g = chip_.link(pin);
   if (!g) return;
+  wake_on_group(g);                               // a reset pin on this net may have changed
   bool woke = false;
   for (auto& d : devs_)
     {
@@ -406,7 +495,8 @@ void DeviceManager::chip_pin_changed(int pin)
             break;
           }
     }
-  if (woke && !in_service_) schedule();
+  if (!in_service_) schedule();
+  (void)woke;
 }
 
 void DeviceManager::window_begin()
@@ -429,7 +519,8 @@ std::string DeviceManager::json() const
     {
       const Device& d = *devs_[k];
       if (k) j += ',';
-      j += "{\"id\":\"" + json_escape(d.id) + "\",\"n\":" + std::to_string(d.n) +
+      std::snprintf(buf, sizeof buf, ",\"vcc\":%.2f", d.vcc);
+      j += "{\"id\":\"" + json_escape(d.id) + "\",\"n\":" + std::to_string(d.n) + buf +
            ",\"status\":\"" + d.status + "\",\"error\":\"" + json_escape(d.error) +
            "\",\"runs\":" + std::to_string(d.runs);
       const size_t tail = d.console.size() > 600 ? d.console.size() - 600 : 0;
@@ -438,6 +529,8 @@ std::string DeviceManager::json() const
       const uint64_t extra = now > d.acc_ps ? now - d.acc_ps : 0;
       for (int i = 0; i < d.n; i++)
         {
+          if (d.out[i] < 0 && !d.group[i] && d.drive[i] == Drive::Float && d.hi_ps[i] == 0 && d.lo_ps[i] == 0)
+            { j += i ? ",null" : "null"; continue; }      // idle pin: keeps big boards' JSON small
           int mv = 0;
           const int lvl = input_level(d, i, &mv);
           const uint64_t h = d.hi_ps[i] + (d.out[i] == 1 ? extra : 0);

@@ -67,8 +67,25 @@
   --sch-stroke:   1px;     /* symbol line width */
   --sch-wire:     2.5px;   /* wire width        */
 
-  /* draw tools */
-  /* ---------- */
+  /* ---- Logic analyzer (draw tools) -------------------------------------- */
+  --la-height:   300px;                           /* waveform area height        */
+  --la-bg:       light-dark(#fbfcfd, #0b0e12);   /* plot background             */
+  --la-grid:     light-dark(#e3e8ee, #1c232c);   /* time grid                   */
+  --la-text:     light-dark(#3a4352, #aab3c0);   /* channel names, time labels  */
+  --la-cursor:   light-dark(#0a84d6, #4cc2ff);   /* hover cursor                */
+  --la-ch0:      light-dark(#d93a2f, #ff6b5e);   /* PB0                         */
+  --la-ch1:      light-dark(#d97706, #ffb02e);   /* PB1                         */
+  --la-ch2:      light-dark(#a16207, #f5d547);   /* PB2                         */
+  --la-ch3:      light-dark(#15803d, #4ade80);   /* PB3                         */
+  --la-ch4:      light-dark(#1d4ed8, #60a5fa);   /* PB4                         */
+  --la-ch5:      light-dark(#7e22ce, #c084fc);   /* PB5                         */
+
+  /* serial terminal (ESP32 lab) */
+  --uart-height:  280px;
+  --uart-bg:      light-dark(#0f1419, #0b0f14);
+  --uart-fg:      light-dark(#d6e2ee, #cfdbe7);
+  --uart-sent:    light-dark(#7cc4ff, #7cc4ff);
+  --uart-note-bg: light-dark(#fff8e1, #2a2412);
 }
 
 /* Forced themes (the ◐ button). */

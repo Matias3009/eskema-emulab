@@ -1,4 +1,6 @@
-# PlatformIO extra script: run the firmware in the ATtiny85 emulator.
+# PlatformIO extra script: run the firmware in the esKema lab.
+# Works for ATtiny85 projects (atmelavr, the C++ emulator) and ESP32 projects
+# (espressif32, Espressif's QEMU; build it once with tools/build_qemu_esp32.sh).
 #
 # In your project's platformio.ini:
 #
@@ -15,17 +17,24 @@
 #   ; custom_emu_open = yes                ; open the browser when the lab starts
 #   ; custom_emu_root = ~/attiny85-emu     ; if this script is copied elsewhere
 #
+#   [env:esp32]                            ; an ESP32 project: same line, same targets
+#   platform = espressif32
+#   board = esp32dev
+#   framework = arduino
+#   extra_scripts = post:/path/to/attiny85-emu/tools/platformio_emulator.py
+#   ; custom_emu_qemu = /path/to/qemu-system-xtensa   ; default: the patched build
+#
 # Then:
 #   pio run -t lab        build, start the web lab in the background and open the
 #                         browser. Run it again after editing: it rebuilds and the
 #                         open page reloads the firmware with the same circuit.
 #                         (The page's "Build" button does the same.)
 #   pio run -t labstop    stop the background lab
-#   pio run -t emulate    build, run headless, print pin changes + variables
-#   pio run -t emutest    build and run an mmcode testbench (fails the build on errors)
+#   pio run -t emulate    build, run headless, print pin changes + variables (ATtiny85)
+#   pio run -t emutest    build and run an mmcode testbench (ATtiny85; fails the build on errors)
 #
-# The circuit is saved in <project>/attiny85-lab.json; the lab's output goes to
-# <project>/.pio/attiny85-lab.log. The emulator is built automatically the
+# The circuit is saved in <project>/attiny85-lab.json (esp32-lab.json for ESP32
+# projects); the lab's output goes to <project>/.pio/attiny85-lab.log. The emulator is built automatically the
 # first time (needs make + g++).
 
 import inspect
@@ -53,8 +62,13 @@ SERVER = os.path.join(ROOT, "server", "attiny85_server.py")
 PROJECT = env.subst("$PROJECT_DIR")  # noqa: F821
 PIOENV = env.subst("$PIOENV")  # noqa: F821
 
+IS_ESP32 = "espressif32" in str(env.get("PIOPLATFORM", "")) and \
+    str(env.BoardConfig().get("build.mcu", "esp32")).lower() == "esp32"  # noqa: F821
+LAB_NAME = "ESP32 lab" if IS_ESP32 else "ATtiny85 lab"
 f_cpu = str(env.BoardConfig().get("build.f_cpu", "8000000L")).rstrip("Ll")  # noqa: F821
 elf = "$BUILD_DIR/${PROGNAME}.elf"
+# ESP32: the lab merges bootloader + partitions + app from the build folder
+firmware_file = "$BUILD_DIR/${PROGNAME}.bin" if IS_ESP32 else elf
 extra = opt("custom_emu_args")
 ms = opt("custom_emu_ms", "2000")
 script = opt("custom_emu_script", "test/tb_main.mm")
@@ -65,6 +79,8 @@ q = shlex.quote
 
 
 def ensure_emulator(*_args, **_kwargs):
+    if IS_ESP32:
+        return
     if not os.path.exists(EMU):
         print("Building the ATtiny85 emulator in", ROOT)
         subprocess.check_call(["make", "-C", ROOT])
@@ -86,15 +102,18 @@ def lab_action(target, source, env):  # noqa: ARG001 (SCons signature)
         info = None
     if info:
         if os.path.realpath(info.get("program_path") or "") == firmware:
-            print(f"ATtiny85 lab already running at {url} - the page reloads the new firmware by itself.")
+            print(f"{LAB_NAME} already running at {url} - the page reloads the new firmware by itself.")
         else:
-            print(f"Port {port} is used by another ATtiny85 lab ({info.get('program_path')}).\n"
+            print(f"Port {port} is used by another esKema lab ({info.get('program_path')}).\n"
                   f"Stop it with `pio run -t labstop` in that project, or set custom_emu_port.")
         return 0
 
     log_path = os.path.join(PROJECT, ".pio", "attiny85-lab.log")
     cmd = [sys.executable, SERVER, "--program", firmware, "--freq", f_cpu, "--port", str(port),
-           "--project", PROJECT, "--env", PIOENV, "--pio", f"{q(sys.executable)} -m platformio"]
+           "--project", PROJECT, "--env", PIOENV, "--pio", f"{q(sys.executable)} -m platformio",
+           "--board", "esp32" if IS_ESP32 else "attiny85"]
+    if IS_ESP32 and opt("custom_emu_qemu"):
+        cmd += ["--qemu", os.path.expanduser(opt("custom_emu_qemu"))]
     if open_browser:
         cmd.append("--open")
     kwargs = {}
@@ -108,7 +127,7 @@ def lab_action(target, source, env):  # noqa: ARG001 (SCons signature)
         time.sleep(0.1)
         try:
             lab_request("api/info")
-            print(f"ATtiny85 lab started at {url}  (log: {log_path}, stop: pio run -t labstop)")
+            print(f"{LAB_NAME} started at {url}  (log: {log_path}, stop: pio run -t labstop)")
             return 0
         except (urllib.error.URLError, OSError, ValueError):
             pass
@@ -119,18 +138,18 @@ def lab_action(target, source, env):  # noqa: ARG001 (SCons signature)
 def labstop_action(target, source, env):  # noqa: ARG001
     try:
         lab_request("api/shutdown", data=b"{}")
-        print(f"Stopped the ATtiny85 lab on port {port}.")
+        print(f"Stopped the esKema lab on port {port}.")
     except (urllib.error.URLError, OSError, ValueError):
-        print(f"No ATtiny85 lab is running on port {port}.")
+        print(f"No esKema lab is running on port {port}.")
     return 0
 
 
 env.AddCustomTarget(  # noqa: F821
     name="lab",
-    dependencies=elf,
+    dependencies=firmware_file,
     actions=[lab_action],
     title="Emulator lab",
-    description="Build and open the ATtiny85 web lab (reuses a running one)",
+    description=f"Build and open the {LAB_NAME} (reuses a running one)",
 )
 
 env.AddCustomTarget(  # noqa: F821
@@ -138,8 +157,20 @@ env.AddCustomTarget(  # noqa: F821
     dependencies=None,
     actions=[labstop_action],
     title="Stop emulator lab",
-    description="Stop the background ATtiny85 web lab",
+    description="Stop the background esKema lab",
 )
+
+
+def avr_only(target, source, env):  # noqa: ARG001
+    print("emulate / emutest run ATtiny85 firmware; for ESP32 use `pio run -t lab` (QEMU + serial terminal).")
+    return 1
+
+
+if IS_ESP32:
+    for name in ("emulate", "emutest"):
+        env.AddCustomTarget(name=name, dependencies=None, actions=[avr_only],  # noqa: F821
+                            title=name.capitalize(), description="ATtiny85 only")
+    Return()  # noqa: F821  (SCons: stop reading this script)
 
 env.AddCustomTarget(  # noqa: F821
     name="emulate",

@@ -27,10 +27,13 @@ import re
 import shlex
 import shutil
 import subprocess
+import signal
 import sys
 import threading
 import time
 import webbrowser
+
+from esp32_lab import Esp32Lab, find_qemu
 from http.server import BaseHTTPRequestHandler, ThreadingHTTPServer
 from pathlib import Path
 from urllib.parse import parse_qs, urlparse
@@ -40,11 +43,24 @@ ROOT = HERE.parent
 WEB = HERE / "web"
 DEFAULT_EMU = ROOT / "build" / "attiny85"
 EXAMPLES = ROOT / "examples" / "build"
+ESP32_EXAMPLES = ROOT / "examples" / "esp32"
 UPLOADS = HERE / "uploads"
+BOARD_NAMES = {"attiny85": "ATtiny85", "esp32": "ESP32-WROOM-32"}
 PROGRAM_EXT = (".elf", ".hex", ".bin")
 SAFE_NAME = re.compile(r"^[A-Za-z0-9_.-]{1,64}$")
 DEV_ID = re.compile(r"^[A-Za-z0-9_]{1,16}$")
+
+# Parts that run an mmcode program inside the emulator. Boards have a fixed
+# pin count and electrical options (see src/devices.hpp, DeviceOptions).
+BOARDS = {
+    # ESP32-WROOM-32 (datasheet v3.8): pin index = GPIO number, EN = 40; 3.3 V;
+    # GPIO34-39 input-only; ADC1 = 32-39, ADC2 = 0, 2, 4, 12-15, 25-27.
+    "esp32": {"pins": 41, "opts": "in=100 mv=200 vcc=3.3 reset=40 noout=34,35,36,37,38,39 "
+                                  "adc=0,2,4,12,13,14,15,25,26,27,32,33,34,35,36,39"},
+}
+DEVICE_TYPES = ("script", *BOARDS)
 EXTRA_PROGRAMS: dict[str, Path] = {}   # --program files from outside examples/ (e.g. PlatformIO)
+EXTRA_BOARD: dict[str, str] = {}       # ... and the lab they belong to
 ANSI = re.compile(r"\x1b\[[0-9;]*[A-Za-z]")
 CSRF_HEADER = "X-Lab"                  # every POST must carry it (blocks cross-site requests)
 
@@ -217,6 +233,8 @@ class Emulator:
 
 
 class Simulation:
+    board = "attiny85"
+
     """Owns the emulator, the run loop and the workbench (LEDs, inputs)."""
 
     FPS = 50
@@ -238,6 +256,14 @@ class Simulation:
         self.links = [0] * 6
         self.dev_cache: dict[str, tuple] = {}      # script part id -> (pins, code) running in the emulator
         self.dev_errors: dict[str, str] = {}       # script part id -> last compile error
+        # logic analyzer: pin edges (t_ns, pin, level) with the levels at the start of the buffer
+        self.trace_on = False
+        self.trace: list[tuple[int, int, int]] = []
+        self.trace_base = 0                         # sequence number of trace[0]
+        self.trace_t0 = 0                           # time (ns) the levels below are valid at
+        self.trace_levels = [0] * 6
+        self.trace_lost = 0
+        self._trace_seen = 0.0                      # last time the page asked (auto-off when it stops)
         self.breakpoints: set[int] = set()
         self.achieved = 0.0          # simulated seconds per real second
         self._ratio_t = time.monotonic()
@@ -259,6 +285,7 @@ class Simulation:
                         st = self.emu.cmd(f"run_us {dt * self.speed * 1e6:.3f}")
                     except EmulatorError as e:
                         st = dict(self.state, error=str(e), halted=True)
+                    self._take_trace(st)
                     self.state = st
                     if st.get("halted") or st.get("break"):
                         self.running = False
@@ -291,12 +318,65 @@ class Simulation:
         self._changed_at = 0.0
         self.load(self.program_path)
 
+    # ---- logic analyzer
+    TRACE_MAX = 400_000                             # edges kept (~20 s of a 10 kHz signal)
+
+    def _take_trace(self, st: dict) -> None:
+        flat = st.pop("trace", None)
+        lost = st.pop("trace_lost", 0)
+        if not self.trace_on or flat is None:
+            return
+        self.trace_lost += lost
+        self.trace.extend(zip(flat[0::3], flat[1::3], flat[2::3]))
+        excess = len(self.trace) - self.TRACE_MAX
+        if excess > 50_000:                         # trim in chunks, keeping the start levels right
+            for t, pin, lvl in self.trace[:excess]:
+                self.trace_levels[pin] = lvl
+                self.trace_t0 = t
+            del self.trace[:excess]
+            self.trace_base += excess
+        if time.monotonic() - self._trace_seen > 10:   # nobody is watching any more
+            self.set_trace(False)
+
+    def set_trace(self, on: bool) -> dict:
+        with self.lock:
+            r = self.emu.cmd("trace " + ("on" if on else "off"))
+            if on and not self.trace_on:
+                self.trace = []
+                self.trace_base = 0
+                self.trace_lost = 0
+                self.trace_t0 = int(r.get("time_ns", 0))
+                self.trace_levels = [int(p.get("level", 0)) for p in self.state.get("pins", [])][:6] or [0] * 6
+            self.trace_on = on
+            self._trace_seen = time.monotonic()
+            return {"ok": True, "on": on}
+
+    def trace_since(self, since: int, limit: int = 150_000) -> dict:
+        with self.lock:
+            self._trace_seen = time.monotonic()
+            end = self.trace_base + len(self.trace)
+            reset = since < self.trace_base or since > end
+            start = self.trace_base if reset else since
+            chunk = self.trace[start - self.trace_base:start - self.trace_base + limit]
+            flat = [x for e in chunk for x in e]
+            return {
+                "ok": True, "on": self.trace_on, "reset": reset,
+                "base": self.trace_base, "t0": self.trace_t0, "levels": self.trace_levels,
+                "next": start + len(chunk), "more": start + len(chunk) < end,
+                "now_ns": int(self.state.get("time_us", 0) * 1000), "lost": self.trace_lost,
+                "edges": flat,
+            }
+
     def _measure(self) -> None:
         now = time.monotonic()
         if now - self._ratio_t >= 0.5:
             sim = self.state.get("time_us", 0.0) / 1e6
             self.achieved = (sim - self._ratio_sim) / (now - self._ratio_t) if self.running else 0.0
             self._ratio_t, self._ratio_sim = now, sim
+
+    def _strip(self, st: dict) -> dict:
+        self._take_trace(st)
+        return st
 
     def stop(self) -> None:
         self._stop.set()
@@ -318,7 +398,7 @@ class Simulation:
             self.breakpoints.clear()
             self.emu.cmd("clearbreaks")
             self.emu.cmd("links " + " ".join(map(str, self.links)))   # wiring survives a reload
-            self.state = self.emu.cmd("state")
+            self.state = self._strip(self.emu.cmd("state"))
             self.running = True
             return r
 
@@ -330,9 +410,9 @@ class Simulation:
                 self.running = False
             elif action == "step":
                 self.running = False
-                self.state = self.emu.cmd(f"step {max(1, min(count, 100000))}")
+                self.state = self._strip(self.emu.cmd(f"step {max(1, min(count, 100000))}"))
             elif action == "reset":
-                self.state = self.emu.cmd("reset")
+                self.state = self._strip(self.emu.cmd("reset"))
             else:
                 return {"ok": False, "error": f"unknown action {action}"}
             return {"ok": True}
@@ -346,7 +426,7 @@ class Simulation:
         with self.lock:
             r = self.emu.cmd(f"pin {pin} {arg}")
             if not self.running:
-                self.state = self.emu.cmd("state")
+                self.state = self._strip(self.emu.cmd("state"))
             return r
 
     def toggle_break(self, addr: int) -> dict:
@@ -363,33 +443,37 @@ class Simulation:
             r = self.emu.cmd("links " + " ".join(map(str, g)))
             for dev_id, dg in (devices or {}).items():
                 if DEV_ID.match(dev_id) and dev_id in self.dev_cache:
-                    self.emu.cmd(f"dev_links {dev_id} " + " ".join(str(max(0, min(int(x), 255))) for x in dg[:16]))
+                    self.emu.cmd(f"dev_links {dev_id} " + " ".join(str(max(0, min(int(x), 255))) for x in dg[:64]))
             if not self.running:
-                self.state = self.emu.cmd("state")
+                self.state = self._strip(self.emu.cmd("state"))
             return r
 
     # ---- script parts (mmcode devices running inside the emulator)
-    def set_device(self, dev_id: str, pins: int, code: str) -> dict:
-        """Compile + start a script part; on a compile error the old program keeps running."""
+    def set_device(self, dev_id: str, pins: int, code: str, kind: str = "script") -> dict:
+        """Compile + start a script part or board; on a compile error the old program keeps running."""
         if not DEV_ID.match(dev_id or ""):
             return {"ok": False, "error": "bad part id"}
-        pins = max(1, min(int(pins), 16))
+        if kind not in DEVICE_TYPES:
+            return {"ok": False, "error": f"unknown part type {kind}"}
+        board = BOARDS.get(kind)
+        pins = board["pins"] if board else max(1, min(int(pins), 16))
+        opts = board["opts"] if board else ""
         code = str(code)[:65536]
         body = "\n".join("|" + line for line in code.replace("\r", "").split("\n"))
         with self.lock:
-            r = self.emu.cmd(f"dev_set {dev_id} {pins}\n{body}\n.end")
-            self.dev_cache[dev_id] = (pins, code)
+            r = self.emu.cmd(f"dev_set {dev_id} {pins} {opts}\n{body}\n.end")
+            self.dev_cache[dev_id] = (kind, pins, code)
             if r.get("ok"):
                 self.dev_errors.pop(dev_id, None)
             else:
                 self.dev_errors[dev_id] = r.get("error", "compile error")
             if not self.running:
-                self.state = self.emu.cmd("state")
+                self.state = self._strip(self.emu.cmd("state"))
             return r
 
     def sync_devices(self, circuit: dict | None) -> None:
         """Make the emulator's script parts match the circuit (new, changed, removed)."""
-        parts = {p.get("id"): p for p in (circuit or {}).get("parts", []) if p.get("type") == "script"}
+        parts = {p.get("id"): p for p in (circuit or {}).get("parts", []) if p.get("type") in DEVICE_TYPES}
         for dev_id in list(self.dev_cache):
             if dev_id not in parts:
                 with self.lock:
@@ -397,22 +481,24 @@ class Simulation:
                     self.dev_cache.pop(dev_id, None)
                     self.dev_errors.pop(dev_id, None)
         for dev_id, p in parts.items():
-            key = (max(1, min(int(p.get("pins", 2)), 16)), str(p.get("code", "")))
+            kind = p.get("type")
+            pins = BOARDS[kind]["pins"] if kind in BOARDS else max(1, min(int(p.get("pins", 2)), 16))
+            key = (kind, pins, str(p.get("code", "")))
             if self.dev_cache.get(dev_id) != key:
-                self.set_device(dev_id, *key)
+                self.set_device(dev_id, pins, key[2], kind)
 
     def device_cmd(self, line: str) -> dict:
         with self.lock:
             r = self.emu.cmd(line)
             if not self.running:
-                self.state = self.emu.cmd("state")
+                self.state = self._strip(self.emu.cmd("state"))
             return r
 
     def poke(self, addr: int, value: int) -> dict:
         with self.lock:
             r = self.emu.cmd(f"poke {addr & 0xFFFF} {value & 0xFF}")
             if not self.running:
-                self.state = self.emu.cmd("state")
+                self.state = self._strip(self.emu.cmd("state"))
             return r
 
     def snapshot(self) -> dict:
@@ -426,6 +512,7 @@ class Simulation:
                 "breakpoints": sorted(self.breakpoints),
                 "build": self.builder.summary(),
                 "dev_errors": self.dev_errors,
+                "board": "attiny85",
             }
 
     def build(self) -> dict:
@@ -433,29 +520,99 @@ class Simulation:
         return self.builder.start(lambda: self.load(path) if path else {"ok": False, "error": "no firmware file"})
 
 
-def list_programs() -> list[dict]:
-    progs = [{"name": n, "kind": "project"} for n in EXTRA_PROGRAMS]
-    for folder, kind in ((EXAMPLES, "example"), (UPLOADS, "upload")):
+def program_folders(board: str) -> list[tuple[Path, str, tuple]]:
+    if board == "esp32":                      # merged flash images
+        return [(UPLOADS / "esp32", "upload", (".bin",)), (ESP32_EXAMPLES, "example", (".bin",))]
+    return [(UPLOADS, "upload", PROGRAM_EXT), (EXAMPLES, "example", PROGRAM_EXT)]
+
+
+def list_programs(board: str = "attiny85") -> list[dict]:
+    progs = [{"name": n, "kind": "project"} for n in EXTRA_PROGRAMS if EXTRA_BOARD.get(n) == board]
+    for folder, kind, ext in reversed(program_folders(board)):
         if folder.is_dir():
             for p in sorted(folder.iterdir()):
-                if p.suffix in PROGRAM_EXT and p.is_file():
+                if p.suffix in ext and p.is_file():
                     progs.append({"name": p.name, "kind": kind})
     return progs
 
 
-def resolve_program(name: str) -> Path | None:
-    if name in EXTRA_PROGRAMS:
+def resolve_program(name: str, board: str = "attiny85") -> Path | None:
+    if name in EXTRA_PROGRAMS and EXTRA_BOARD.get(name) == board:
         return EXTRA_PROGRAMS[name]
     if not SAFE_NAME.match(name or ""):
         return None
-    for folder in (UPLOADS, EXAMPLES):
+    for folder, _, ext in program_folders(board):
         p = folder / name
-        if p.suffix in PROGRAM_EXT and p.is_file():
+        if p.suffix in ext and p.is_file():
             return p
     return None
 
 
-def make_handler(sim: Simulation):
+def project_board(project: Path | None, env: str | None) -> str | None:
+    """Which lab a PlatformIO project builds for (from its platformio.ini)."""
+    if not project:
+        return None
+    try:
+        text = (project / "platformio.ini").read_text()
+    except OSError:
+        return None
+    section = text
+    if env and f"[env:{env}]" in text:
+        section = text.split(f"[env:{env}]", 1)[1].split("\n[", 1)[0]
+    return "esp32" if "espressif32" in section else "attiny85"
+
+
+class Labs:
+    """The running lab: one microcontroller per lab (ATtiny85 or ESP32)."""
+
+    def __init__(self, args, project: Path | None, env: str | None):
+        self.args, self.project, self.env = args, project, env
+        self.lab = None
+        self.lock = threading.Lock()
+
+    def current(self):
+        """The running lab; waits while a lab switch is in progress."""
+        with self.lock:
+            return self.lab
+
+    def circuit_file(self, board: str) -> Path:
+        if self.args.circuit:
+            c = self.args.circuit
+            return c if board == "attiny85" else c.with_name(f"{c.stem}-esp32{c.suffix}")
+        if self.project:
+            return self.project / ("esp32-lab.json" if board == "esp32" else "attiny85-lab.json")
+        return HERE / ("circuit-esp32.json" if board == "esp32" else "circuit.json")
+
+    def start(self, board: str, program: Path | None = None):
+        with self.lock:
+            if self.lab:
+                self.lab.stop()
+                self.lab = None
+            store = CircuitStore(self.circuit_file(board))
+            same = project_board(self.project, self.env) == board      # the Build button builds for this lab
+            builder = Builder(self.project if same else None, self.env, find_pio(self.args.pio) if same else None)
+            if board == "esp32":
+                lab = Esp32Lab(find_qemu(self.args.qemu), store, builder, EXTRA_PROGRAMS)
+                program = program or ESP32_EXAMPLES / "esp32_demo.bin"
+            else:
+                lab = Simulation(Emulator(self.args.emulator, self.args.freq, self.args.ckdiv8), store, builder)
+                program = program or EXAMPLES / "blink.elf"
+            if program and program.exists():
+                program = program.resolve()
+                if not any(f in program.parents for f in (EXAMPLES, ESP32_EXAMPLES, UPLOADS)):
+                    name = f"{program.parent.name}/{program.name}"   # e.g. "attiny85/firmware.elf"
+                    EXTRA_PROGRAMS[name] = program
+                    EXTRA_BOARD[name] = board
+                r = lab.load(program)
+                if not r.get("ok"):
+                    print(f"could not load {program}: {r.get('error')}", file=sys.stderr)
+            lab.sync_devices(store.data)      # script parts of the saved circuit (ATtiny85 lab)
+            self.lab = lab
+            print(f"{BOARD_NAMES[board]} lab · circuit saved to {store.path}", file=sys.stderr)
+            return lab
+
+
+def make_handler(labs: Labs):
     class Handler(BaseHTTPRequestHandler):
         server_version = "attiny85-lab/1.0"
 
@@ -479,6 +636,12 @@ def make_handler(sim: Simulation):
                 raise ValueError("request too large")
             return self.rfile.read(n) if n else b""
 
+        def _body_large(self) -> bytes:           # flash images: up to 16 MB
+            n = int(self.headers.get("Content-Length") or 0)
+            if n > 16 << 20:
+                raise ValueError("file larger than 16 MB")
+            return self.rfile.read(n) if n else b""
+
         def _payload(self) -> dict:
             raw = self._body()
             return json.loads(raw) if raw else {}
@@ -486,6 +649,7 @@ def make_handler(sim: Simulation):
         # ------------------------------------------------------------- GET
         def do_GET(self):
             url = urlparse(self.path)
+            sim = labs.current()                 # the current lab (ATtiny85 or ESP32)
             try:
                 if url.path == "/api/state":
                     return self._json(sim.snapshot())
@@ -493,11 +657,21 @@ def make_handler(sim: Simulation):
                     return self._json({"ok": True, "circuit": sim.store.data})
                 if url.path == "/api/build":
                     return self._json(sim.builder.status())
+                if url.path == "/api/trace":
+                    since = int(parse_qs(url.query).get("since", ["-1"])[0])
+                    return self._json(sim.trace_since(since))
                 if url.path == "/api/info":
                     return self._json({"ok": True, "program_path": str(sim.program_path or ""),
                                        "project": str(sim.builder.project or ""), "pid": os.getpid()})
                 if url.path == "/api/programs":
-                    return self._json({"programs": list_programs(), "current": sim.program})
+                    return self._json({"programs": list_programs(sim.board), "current": sim.program})
+                if url.path == "/api/lab":
+                    return self._json({"ok": True, "board": sim.board, "boards": BOARD_NAMES,
+                                       "qemu": find_qemu(labs.args.qemu)})
+                if url.path == "/api/uart":
+                    if not hasattr(sim, "uart_since"):
+                        return self._json({"ok": False, "error": "the serial terminal belongs to the ESP32 lab"}, 400)
+                    return self._json(sim.uart_since(int(parse_qs(url.query).get("since", ["-1"])[0])))
                 if url.path == "/api/disasm":
                     q = parse_qs(url.query)
                     if "pc" in q:
@@ -531,20 +705,34 @@ def make_handler(sim: Simulation):
             url = urlparse(self.path)
             if self.headers.get(CSRF_HEADER) != "1":
                 return self._json({"ok": False, "error": f"missing {CSRF_HEADER} header"}, 403)
+            sim = labs.current()
             try:
                 if url.path == "/api/upload":
                     name = parse_qs(url.query).get("name", [""])[0]
                     name = Path(name).name
-                    if not SAFE_NAME.match(name) or Path(name).suffix not in PROGRAM_EXT:
-                        return self._json({"ok": False, "error": "file must be .hex, .elf or .bin"}, 400)
-                    data = self._body()
-                    UPLOADS.mkdir(exist_ok=True)
-                    (UPLOADS / name).write_bytes(data)
-                    return self._json(sim.load(UPLOADS / name))
+                    folder, _, ext = program_folders(sim.board)[0]
+                    if not SAFE_NAME.match(name) or Path(name).suffix not in ext:
+                        what = "a merged ESP32 flash image (.bin)" if sim.board == "esp32" else ".hex, .elf or .bin"
+                        return self._json({"ok": False, "error": f"file must be {what}"}, 400)
+                    data = self._body_large() if sim.board == "esp32" else self._body()
+                    folder.mkdir(parents=True, exist_ok=True)
+                    (folder / name).write_bytes(data)
+                    return self._json(sim.load(folder / name))
 
                 p = self._payload()
+                if url.path == "/api/lab":
+                    board = str(p.get("board", ""))
+                    if board not in BOARD_NAMES:
+                        return self._json({"ok": False, "error": "unknown board"}, 400)
+                    if board != sim.board:
+                        labs.start(board)
+                    return self._json({"ok": True, "board": board})
+                if url.path == "/api/uart":
+                    if not hasattr(sim, "uart_send"):
+                        return self._json({"ok": False, "error": "the serial terminal belongs to the ESP32 lab"}, 400)
+                    return self._json(sim.uart_send(str(p.get("text", ""))[:4096]))
                 if url.path == "/api/load":
-                    path = resolve_program(p.get("name", ""))
+                    path = resolve_program(p.get("name", ""), sim.board)
                     if not path:
                         return self._json({"ok": False, "error": "unknown program"}, 404)
                     return self._json(sim.load(path))
@@ -567,6 +755,8 @@ def make_handler(sim: Simulation):
                     return self._json({"ok": True})
                 if url.path == "/api/build":
                     return self._json(sim.build())
+                if url.path == "/api/trace":
+                    return self._json(sim.set_trace(bool(p.get("on"))))
                 if url.path == "/api/shutdown":
                     threading.Thread(target=self.server.shutdown, daemon=True).start()
                     return self._json({"ok": True})
@@ -574,7 +764,8 @@ def make_handler(sim: Simulation):
                     devs = p.get("devices") or {}
                     return self._json(sim.set_links(list(p.get("groups", [])), devs if isinstance(devs, dict) else {}))
                 if url.path == "/api/device":
-                    return self._json(sim.set_device(str(p["id"]), int(p.get("pins", 2)), str(p.get("code", ""))))
+                    return self._json(sim.set_device(str(p["id"]), int(p.get("pins", 2)), str(p.get("code", "")),
+                                                     str(p.get("type", "script"))))
                 if url.path in ("/api/devreset", "/api/devpin"):
                     dev_id = str(p.get("id", ""))
                     if dev_id not in sim.dev_cache:
@@ -610,6 +801,8 @@ def main() -> int:
     ap.add_argument("--pio", help='command that runs PlatformIO (default: found automatically, e.g. "pio")')
     ap.add_argument("--circuit", type=Path, help="file that keeps the schematic (default: <project>/attiny85-lab.json)")
     ap.add_argument("--open", action="store_true", help="open the page in the web browser")
+    ap.add_argument("--board", choices=sorted(BOARD_NAMES), help="which lab to start (one microcontroller per lab)")
+    ap.add_argument("--qemu", help="qemu-system-xtensa for the ESP32 lab (default: the patched build, then ESP-IDF's)")
     args = ap.parse_args()
 
     if not args.emulator.exists():
@@ -622,42 +815,39 @@ def main() -> int:
         env = env or detected_env
     if project:
         project = project.resolve()
-    circuit_file = args.circuit or (project / "attiny85-lab.json" if project else HERE / "circuit.json")
-    builder = Builder(project, env, find_pio(args.pio) if project else None)
-    sim = Simulation(Emulator(args.emulator, args.freq, args.ckdiv8), CircuitStore(circuit_file), builder)
-    program = args.program or (EXAMPLES / "blink.elf")
-    if program.exists():
-        program = program.resolve()
-        if EXAMPLES not in program.parents and UPLOADS not in program.parents:
-            # e.g. .pio/build/attiny85/firmware.elf -> "attiny85/firmware.elf"
-            EXTRA_PROGRAMS[f"{program.parent.name}/{program.name}"] = program
-        r = sim.load(program)
-        if not r.get("ok"):
-            print(f"could not load {program}: {r.get('error')}", file=sys.stderr)
-    sim.sync_devices(sim.store.data)          # script parts of the saved circuit
+    # one microcontroller per lab: --board, else what the project/firmware is for
+    board = args.board or project_board(project, env) or (
+        "esp32" if args.program and args.program.suffix == ".bin" and args.program.stat().st_size > 0x10000 else "attiny85")
+    labs = Labs(args, project, env)
+    labs.start(board, args.program)
 
     try:
-        httpd = ThreadingHTTPServer((args.host, args.port), make_handler(sim))
+        httpd = ThreadingHTTPServer((args.host, args.port), make_handler(labs))
     except OSError as e:
         print(f"cannot listen on {args.host}:{args.port}: {e}", file=sys.stderr)
-        sim.stop()
+        labs.lab.stop()
         return 1
     url = f"http://{'127.0.0.1' if args.host in ('0.0.0.0', '::') else args.host}:{args.port}/"
-    print(f"ATtiny85 lab running on {url}  (Ctrl+C to stop)")
-    print(f"circuit saved to {circuit_file}")
+    print(f"esKema running on {url}  (Ctrl+C to stop)")
+    builder = labs.lab.builder
     if builder.available:
         print(f"Build button: {' '.join(builder.command())}")
     elif project:
         print("PlatformIO not found: the Build button is disabled (use --pio)", file=sys.stderr)
+    if labs.lab.board == "esp32" and not find_qemu(args.qemu):
+        print("ESP32 QEMU not found: run tools/build_qemu_esp32.sh or pass --qemu", file=sys.stderr)
     if args.open:
         threading.Timer(0.4, lambda: webbrowser.open(url)).start()
+    def on_term(*_):                     # `kill`: stop the lab (and its QEMU) like Ctrl+C does
+        raise KeyboardInterrupt
+    signal.signal(signal.SIGTERM, on_term)
     try:
         httpd.serve_forever()
     except KeyboardInterrupt:
         pass
     finally:
         httpd.server_close()
-        sim.stop()
+        labs.lab.stop()
     return 0
 
 
